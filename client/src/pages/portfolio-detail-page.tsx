@@ -97,6 +97,17 @@ function AssetRow({
                   <ScoreBar label="Tecnica" value={recommendation.recommendation.technicalScore} />
                   <ScoreBar label="Fundamentalista" value={recommendation.recommendation.fundamentalScore} />
                   <ScoreBar label="Sentimento" value={recommendation.recommendation.sentimentScore} />
+                  <ScoreBar label="Macro" value={recommendation.recommendation.macroScore} />
+                  {recommendation.recommendation.onchainScore !== undefined && (
+                    <ScoreBar label="On-Chain" value={recommendation.recommendation.onchainScore} />
+                  )}
+                  {recommendation.recommendation.circuitBreakerTriggered && (
+                    <div className="mt-2 px-2 py-1.5 rounded bg-red-500/10 border border-red-500/20" data-testid="circuit-breaker-alert">
+                      <span className="text-[10px] font-mono text-red-400">
+                        ⚡ Circuit Breaker: {recommendation.recommendation.circuitBreakerTriggered.replace(/_/g, " ")}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

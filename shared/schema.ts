@@ -214,6 +214,13 @@ export type InsertTransaction = z.infer<typeof insertTransactionSchema>;
 export type Alert = typeof alerts.$inferSelect;
 export type InsertAlert = z.infer<typeof insertAlertSchema>;
 
+export type PillarScoreDetail = {
+  name: string;
+  score: number;
+  weight: number;
+  weightedScore: number;
+};
+
 export type Recommendation = {
   action: "MANTER" | "RETIRAR" | "REBALANCEAR";
   confidence: number;
@@ -223,6 +230,10 @@ export type Recommendation = {
   technicalScore: number;
   fundamentalScore: number;
   sentimentScore: number;
+  macroScore: number;
+  onchainScore?: number;
+  circuitBreakerTriggered: string | null;
+  pillarDetails: Record<string, PillarScoreDetail>;
 };
 
 export type AssetRecommendation = {

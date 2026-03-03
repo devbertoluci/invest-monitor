@@ -96,6 +96,7 @@ export default function DashboardPage() {
             <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-4">Performance por Ativo</h2>
             <div className="space-y-1">
               {[...d.topPerformers, ...d.worstPerformers]
+                .filter((asset: any, idx: number, arr: any[]) => arr.findIndex((a: any) => a.id === asset.id) === idx)
                 .sort((a, b) => parseFloat(b.returnPct || "0") - parseFloat(a.returnPct || "0"))
                 .map((asset: any) => {
                   const ret = parseFloat(asset.returnPct || "0");

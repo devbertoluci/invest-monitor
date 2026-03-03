@@ -1,0 +1,928 @@
+# Prompt Replit Agent — Melhoria #1: Motor de Recomendação Adaptativo
+
+> Este prompt SUBSTITUI a seção "Motor de Recomendações" do prompt original do backend.
+> Cole no agente do Replit como instrução de refatoração.
+
+---
+
+## Objetivo
+
+Refatorar o motor de recomendações para eliminar a abordagem de pesos fixos genéricos (40/35/25) e implementar um sistema de scoring **adaptativo por classe de ativo**, onde cada tipo de investimento (Ação BR, Ação US, FII, Cripto, ETF, Renda Fixa) possui seu próprio perfil de análise com indicadores, pesos e thresholds calibrados para o comportamento real daquela classe.
+
+---
+
+## Arquitetura do Novo Motor
+
+### Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── recommendation_engine/
+│   │   ├── __init__.py
+│   │   ├── engine.py                  # Orquestrador principal
+│   │   ├── base_analyzer.py           # Classe abstrata de análise
+│   │   ├── score_aggregator.py        # Combina scores com pesos dinâmicos
+│   │   ├── profiles/
+│   │   │   ├── __init__.py
+│   │   │   ├── acao_br_profile.py     # Perfil para ações brasileiras
+│   │   │   ├── acao_us_profile.py     # Perfil para ações americanas
+│   │   │   ├── fii_profile.py         # Perfil para fundos imobiliários
+│   │   │   ├── cripto_profile.py      # Perfil para criptomoedas
+│   │   │   ├── etf_profile.py         # Perfil para ETFs
+│   │   │   └── renda_fixa_profile.py  # Perfil para renda fixa
+│   │   ├── indicators/
+│   │   │   ├── __init__.py
+│   │   │   ├── technical.py           # RSI, MACD, Bollinger, MMs, Volume
+│   │   │   ├── fundamental.py         # P/L, P/VP, ROE, DY, Dívida
+│   │   │   ├── sentiment.py           # Fear & Greed, tendência de mercado
+│   │   │   ├── fii_specific.py        # Vacância, P/VP patrimonial, DY mensal
+│   │   │   ├── cripto_specific.py     # Dominância BTC, funding rate, on-chain
+│   │   │   └── macro.py               # Selic, IPCA, câmbio, curva de juros
+│   │   ├── normalizers/
+│   │   │   ├── __init__.py
+│   │   │   └── score_normalizer.py    # Normaliza scores para escala 0-100
+│   │   └── rules/
+│   │       ├── __init__.py
+│   │       ├── circuit_breakers.py    # Regras absolutas de override
+│   │       └── decision_matrix.py     # Lógica final MANTER/RETIRAR/REBALANCEAR
+```
+
+---
+
+## 1. Perfis por Classe de Ativo
+
+Cada perfil define QUAIS indicadores são relevantes, com qual PESO, e quais THRESHOLDS usar.
+
+### Modelo do Perfil (base_analyzer.py)
+
+```python
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import Enum
+from typing import Dict, List, Optional
+
+
+class AssetClass(str, Enum):
+    ACAO_BR = "ACAO_BR"
+    ACAO_US = "ACAO_US"
+    FII = "FII"
+    CRIPTO = "CRIPTO"
+    ETF = "ETF"
+    RENDA_FIXA = "RENDA_FIXA"
+
+
+class RiskProfile(str, Enum):
+    CONSERVADOR = "CONSERVADOR"
+    MODERADO = "MODERADO"
+    AGRESSIVO = "AGRESSIVO"
+
+
+@dataclass
+class IndicatorWeight:
+    """Define um indicador com seu peso e thresholds específicos."""
+    name: str
+    weight: float  # Peso relativo dentro do pilar (0.0 a 1.0)
+    bullish_threshold: float  # Acima disso = sinal positivo
+    bearish_threshold: float  # Abaixo disso = sinal negativo
+    enabled: bool = True
+
+
+@dataclass
+class PillarConfig:
+    """Configuração de um pilar de análise (técnico, fundamental, etc.)."""
+    name: str
+    base_weight: float  # Peso base do pilar no score final
+    indicators: List[IndicatorWeight]
+
+    @property
+    def total_indicator_weight(self) -> float:
+        return sum(i.weight for i in self.indicators if i.enabled)
+
+
+@dataclass
+class AssetProfile:
+    """Perfil completo de análise para uma classe de ativo."""
+    asset_class: AssetClass
+    pillars: Dict[str, PillarConfig]
+    circuit_breakers: List[str]  # IDs das regras de override aplicáveis
+    risk_adjustments: Dict[RiskProfile, Dict[str, float]]  # Ajustes de peso por perfil de risco
+
+
+class BaseAnalyzer(ABC):
+    """Classe base que todo perfil de ativo deve implementar."""
+
+    @abstractmethod
+    def get_profile(self) -> AssetProfile:
+        """Retorna a configuração de indicadores e pesos."""
+        pass
+
+    @abstractmethod
+    def compute_technical_score(self, market_data: dict) -> float:
+        """Calcula score técnico (0-100)."""
+        pass
+
+    @abstractmethod
+    def compute_fundamental_score(self, fundamental_data: dict) -> float:
+        """Calcula score fundamentalista (0-100)."""
+        pass
+
+    @abstractmethod
+    def compute_sentiment_score(self, sentiment_data: dict) -> float:
+        """Calcula score de sentimento (0-100)."""
+        pass
+
+    @abstractmethod
+    def compute_context_score(self, context_data: dict) -> float:
+        """Calcula score de contexto macro/setorial (0-100)."""
+        pass
+```
+
+---
+
+### Perfil: Ações Brasileiras (acao_br_profile.py)
+
+```python
+class AcaoBRAnalyzer(BaseAnalyzer):
+
+    def get_profile(self) -> AssetProfile:
+        return AssetProfile(
+            asset_class=AssetClass.ACAO_BR,
+            pillars={
+                "technical": PillarConfig(
+                    name="Análise Técnica",
+                    base_weight=0.30,
+                    indicators=[
+                        IndicatorWeight("rsi_14", weight=0.25, bullish_threshold=40, bearish_threshold=70),
+                        IndicatorWeight("macd_crossover", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("mm20_mm50_cross", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("bollinger_position", weight=0.15, bullish_threshold=0.2, bearish_threshold=0.8),
+                        IndicatorWeight("volume_trend", weight=0.10, bullish_threshold=1.2, bearish_threshold=0.8),
+                        IndicatorWeight("adx_strength", weight=0.10, bullish_threshold=25, bearish_threshold=20),
+                    ]
+                ),
+                "fundamental": PillarConfig(
+                    name="Análise Fundamentalista",
+                    base_weight=0.35,
+                    indicators=[
+                        IndicatorWeight("p_l_ratio", weight=0.20, bullish_threshold=0.8, bearish_threshold=1.5),
+                        # threshold relativo à média do setor (0.8 = 80% da média)
+                        IndicatorWeight("p_vp_ratio", weight=0.15, bullish_threshold=1.0, bearish_threshold=2.5),
+                        IndicatorWeight("roe", weight=0.20, bullish_threshold=15, bearish_threshold=8),
+                        IndicatorWeight("dividend_yield", weight=0.15, bullish_threshold=6, bearish_threshold=2),
+                        IndicatorWeight("divida_patrimonio", weight=0.15, bullish_threshold=0.5, bearish_threshold=1.5),
+                        # invertido: menor é melhor
+                        IndicatorWeight("crescimento_receita_yoy", weight=0.15, bullish_threshold=10, bearish_threshold=-5),
+                    ]
+                ),
+                "sentiment": PillarConfig(
+                    name="Sentimento e Contexto",
+                    base_weight=0.15,
+                    indicators=[
+                        IndicatorWeight("ibovespa_trend_30d", weight=0.40, bullish_threshold=2, bearish_threshold=-3),
+                        IndicatorWeight("sector_momentum", weight=0.35, bullish_threshold=1, bearish_threshold=-2),
+                        IndicatorWeight("foreign_flow", weight=0.25, bullish_threshold=0, bearish_threshold=0),
+                        # fluxo estrangeiro positivo/negativo
+                    ]
+                ),
+                "macro": PillarConfig(
+                    name="Contexto Macroeconômico",
+                    base_weight=0.20,
+                    indicators=[
+                        IndicatorWeight("selic_direction", weight=0.35, bullish_threshold=0, bearish_threshold=0),
+                        # Selic caindo = bullish para ações
+                        IndicatorWeight("ipca_trend", weight=0.25, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("cambio_brl_usd", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("risco_pais_embi", weight=0.20, bullish_threshold=200, bearish_threshold=350),
+                    ]
+                ),
+            },
+            circuit_breakers=[
+                "stop_loss_15pct",
+                "take_profit_50pct",
+                "negative_return_6months",
+                "company_fraud_alert",
+            ],
+            risk_adjustments={
+                RiskProfile.CONSERVADOR: {
+                    "technical": 0.20,
+                    "fundamental": 0.45,
+                    "sentiment": 0.10,
+                    "macro": 0.25,
+                },
+                RiskProfile.MODERADO: {
+                    "technical": 0.30,
+                    "fundamental": 0.35,
+                    "sentiment": 0.15,
+                    "macro": 0.20,
+                },
+                RiskProfile.AGRESSIVO: {
+                    "technical": 0.45,
+                    "fundamental": 0.25,
+                    "sentiment": 0.15,
+                    "macro": 0.15,
+                },
+            }
+        )
+```
+
+---
+
+### Perfil: Fundos Imobiliários (fii_profile.py)
+
+FIIs têm comportamento COMPLETAMENTE diferente de ações. O motor precisa refletir isso.
+
+```python
+class FIIAnalyzer(BaseAnalyzer):
+
+    def get_profile(self) -> AssetProfile:
+        return AssetProfile(
+            asset_class=AssetClass.FII,
+            pillars={
+                "technical": PillarConfig(
+                    name="Análise Técnica",
+                    base_weight=0.15,  # Muito menos relevante para FIIs
+                    indicators=[
+                        IndicatorWeight("rsi_14", weight=0.40, bullish_threshold=35, bearish_threshold=65),
+                        IndicatorWeight("mm20_price_distance", weight=0.30, bullish_threshold=-3, bearish_threshold=5),
+                        IndicatorWeight("volume_anomaly", weight=0.30, bullish_threshold=1.5, bearish_threshold=0.5),
+                    ]
+                ),
+                "fundamental": PillarConfig(
+                    name="Análise Fundamentalista FII",
+                    base_weight=0.50,  # Pilar dominante para FIIs
+                    indicators=[
+                        IndicatorWeight("dividend_yield_mensal", weight=0.25, bullish_threshold=0.75, bearish_threshold=0.45),
+                        # DY mensal em %
+                        IndicatorWeight("p_vp_patrimonial", weight=0.20, bullish_threshold=0.95, bearish_threshold=1.15),
+                        IndicatorWeight("vacancia_fisica", weight=0.20, bullish_threshold=5, bearish_threshold=15),
+                        # % vacância (menor = melhor)
+                        IndicatorWeight("dy_consistency_12m", weight=0.15, bullish_threshold=80, bearish_threshold=50),
+                        # % de meses com DY estável ou crescente
+                        IndicatorWeight("qtd_imoveis", weight=0.10, bullish_threshold=5, bearish_threshold=1),
+                        # diversificação do portfólio
+                        IndicatorWeight("dy_vs_selic_spread", weight=0.10, bullish_threshold=3, bearish_threshold=0.5),
+                        # spread do DY anualizado sobre Selic
+                    ]
+                ),
+                "sentiment": PillarConfig(
+                    name="Sentimento Setor Imobiliário",
+                    base_weight=0.10,
+                    indicators=[
+                        IndicatorWeight("ifix_trend_30d", weight=0.50, bullish_threshold=1, bearish_threshold=-2),
+                        IndicatorWeight("segment_trend", weight=0.50, bullish_threshold=0, bearish_threshold=0),
+                        # logística, shoppings, lajes, etc.
+                    ]
+                ),
+                "macro": PillarConfig(
+                    name="Contexto Macro para FIIs",
+                    base_weight=0.25,  # FIIs são MUITO sensíveis a juros
+                    indicators=[
+                        IndicatorWeight("selic_direction", weight=0.40, bullish_threshold=0, bearish_threshold=0),
+                        # Selic caindo = muito bullish para FIIs
+                        IndicatorWeight("curva_juros_futuros", weight=0.30, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("ipca_trend", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("igpm_trend", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        # IGP-M impacta contratos de aluguel
+                    ]
+                ),
+            },
+            circuit_breakers=[
+                "stop_loss_15pct",
+                "dy_drop_30pct",              # DY caiu mais de 30% nos últimos 12 meses
+                "vacancia_critica_30pct",      # Vacância acima de 30%
+                "gestora_red_flag",            # Problemas com a gestora
+                "single_tenant_risk",          # FII com inquilino único em risco
+            ],
+            risk_adjustments={
+                RiskProfile.CONSERVADOR: {
+                    "technical": 0.10,
+                    "fundamental": 0.55,
+                    "sentiment": 0.05,
+                    "macro": 0.30,
+                },
+                RiskProfile.MODERADO: {
+                    "technical": 0.15,
+                    "fundamental": 0.50,
+                    "sentiment": 0.10,
+                    "macro": 0.25,
+                },
+                RiskProfile.AGRESSIVO: {
+                    "technical": 0.25,
+                    "fundamental": 0.40,
+                    "sentiment": 0.15,
+                    "macro": 0.20,
+                },
+            }
+        )
+```
+
+---
+
+### Perfil: Criptomoedas (cripto_profile.py)
+
+Cripto é outro universo. Fundamentalista clássico não se aplica. Sentimento e on-chain dominam.
+
+```python
+class CriptoAnalyzer(BaseAnalyzer):
+
+    def get_profile(self) -> AssetProfile:
+        return AssetProfile(
+            asset_class=AssetClass.CRIPTO,
+            pillars={
+                "technical": PillarConfig(
+                    name="Análise Técnica Cripto",
+                    base_weight=0.30,
+                    indicators=[
+                        IndicatorWeight("rsi_14", weight=0.20, bullish_threshold=35, bearish_threshold=75),
+                        # thresholds mais extremos para cripto
+                        IndicatorWeight("macd_crossover", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("mm50_mm200_cross", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        # golden/death cross mais relevante em cripto
+                        IndicatorWeight("volatility_30d", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("support_resistance_proximity", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("volume_profile", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                    ]
+                ),
+                "onchain": PillarConfig(
+                    name="Métricas On-Chain",
+                    base_weight=0.25,  # Pilar exclusivo de cripto
+                    indicators=[
+                        IndicatorWeight("exchange_netflow", weight=0.30, bullish_threshold=0, bearish_threshold=0),
+                        # saída de exchanges = bullish
+                        IndicatorWeight("active_addresses_trend", weight=0.20, bullish_threshold=5, bearish_threshold=-10),
+                        IndicatorWeight("whale_accumulation", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("mvrv_ratio", weight=0.15, bullish_threshold=1.0, bearish_threshold=3.5),
+                        IndicatorWeight("funding_rate", weight=0.15, bullish_threshold=-0.01, bearish_threshold=0.05),
+                    ]
+                ),
+                "sentiment": PillarConfig(
+                    name="Sentimento Cripto",
+                    base_weight=0.30,  # Sentimento domina em cripto
+                    indicators=[
+                        IndicatorWeight("fear_greed_index", weight=0.30, bullish_threshold=25, bearish_threshold=75),
+                        IndicatorWeight("btc_dominance_trend", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("social_volume", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("google_trends", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("market_cap_rank_change", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                    ]
+                ),
+                "macro": PillarConfig(
+                    name="Contexto Macro Cripto",
+                    base_weight=0.15,
+                    indicators=[
+                        IndicatorWeight("dxy_trend", weight=0.35, bullish_threshold=0, bearish_threshold=0),
+                        # DXY caindo = bullish para cripto
+                        IndicatorWeight("fed_rate_direction", weight=0.30, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("sp500_correlation", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("regulatory_risk_score", weight=0.15, bullish_threshold=0, bearish_threshold=0),
+                    ]
+                ),
+            },
+            circuit_breakers=[
+                "stop_loss_25pct",             # Threshold maior para cripto (25% ao invés de 15%)
+                "take_profit_100pct",           # Realização em 100% de ganho
+                "exchange_hack_alert",          # Hack em exchange relevante
+                "regulatory_ban",               # Banimento regulatório
+                "stablecoin_depeg",             # Depeg de stablecoin correlata
+                "network_congestion_critical",  # Rede congestionada (risco operacional)
+            ],
+            risk_adjustments={
+                RiskProfile.CONSERVADOR: {
+                    "technical": 0.20,
+                    "onchain": 0.20,
+                    "sentiment": 0.25,
+                    "macro": 0.35,
+                },
+                RiskProfile.MODERADO: {
+                    "technical": 0.30,
+                    "onchain": 0.25,
+                    "sentiment": 0.30,
+                    "macro": 0.15,
+                },
+                RiskProfile.AGRESSIVO: {
+                    "technical": 0.35,
+                    "onchain": 0.30,
+                    "sentiment": 0.25,
+                    "macro": 0.10,
+                },
+            }
+        )
+```
+
+---
+
+### Perfil: Ações Americanas (acao_us_profile.py)
+
+```python
+class AcaoUSAnalyzer(BaseAnalyzer):
+
+    def get_profile(self) -> AssetProfile:
+        return AssetProfile(
+            asset_class=AssetClass.ACAO_US,
+            pillars={
+                "technical": PillarConfig(
+                    name="Análise Técnica",
+                    base_weight=0.30,
+                    indicators=[
+                        IndicatorWeight("rsi_14", weight=0.20, bullish_threshold=40, bearish_threshold=70),
+                        IndicatorWeight("macd_crossover", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("mm50_mm200_cross", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("bollinger_position", weight=0.15, bullish_threshold=0.2, bearish_threshold=0.8),
+                        IndicatorWeight("volume_trend", weight=0.15, bullish_threshold=1.3, bearish_threshold=0.7),
+                        IndicatorWeight("atr_volatility", weight=0.10, bullish_threshold=0, bearish_threshold=0),
+                    ]
+                ),
+                "fundamental": PillarConfig(
+                    name="Análise Fundamentalista",
+                    base_weight=0.35,
+                    indicators=[
+                        IndicatorWeight("pe_ratio_vs_sector", weight=0.20, bullish_threshold=0.8, bearish_threshold=1.5),
+                        IndicatorWeight("peg_ratio", weight=0.15, bullish_threshold=1.0, bearish_threshold=2.0),
+                        # PEG mais usado em US stocks
+                        IndicatorWeight("roe", weight=0.15, bullish_threshold=18, bearish_threshold=10),
+                        IndicatorWeight("free_cash_flow_yield", weight=0.15, bullish_threshold=5, bearish_threshold=1),
+                        IndicatorWeight("revenue_growth_yoy", weight=0.15, bullish_threshold=12, bearish_threshold=-3),
+                        IndicatorWeight("debt_to_equity", weight=0.10, bullish_threshold=0.5, bearish_threshold=2.0),
+                        IndicatorWeight("earnings_surprise_trend", weight=0.10, bullish_threshold=2, bearish_threshold=-5),
+                        # últimos 4 earnings vs expectativa
+                    ]
+                ),
+                "sentiment": PillarConfig(
+                    name="Sentimento de Mercado US",
+                    base_weight=0.15,
+                    indicators=[
+                        IndicatorWeight("sp500_trend_30d", weight=0.30, bullish_threshold=2, bearish_threshold=-3),
+                        IndicatorWeight("vix_level", weight=0.25, bullish_threshold=15, bearish_threshold=30),
+                        IndicatorWeight("sector_etf_flow", weight=0.25, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("analyst_consensus_change", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                    ]
+                ),
+                "macro": PillarConfig(
+                    name="Contexto Macro US",
+                    base_weight=0.20,
+                    indicators=[
+                        IndicatorWeight("fed_rate_direction", weight=0.30, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("us_10y_yield_trend", weight=0.25, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("dxy_trend", weight=0.20, bullish_threshold=0, bearish_threshold=0),
+                        IndicatorWeight("cambio_brl_usd_impact", weight=0.25, bullish_threshold=0, bearish_threshold=0),
+                        # impacto cambial no retorno em BRL
+                    ]
+                ),
+            },
+            circuit_breakers=[
+                "stop_loss_15pct",
+                "take_profit_50pct",
+                "negative_return_6months",
+                "earnings_miss_consecutive",   # 2+ earnings misses consecutivos
+                "cambio_loss_override",         # Lucro em USD mas prejuízo em BRL pelo câmbio
+            ],
+            risk_adjustments={
+                RiskProfile.CONSERVADOR: {
+                    "technical": 0.20,
+                    "fundamental": 0.45,
+                    "sentiment": 0.10,
+                    "macro": 0.25,
+                },
+                RiskProfile.MODERADO: {
+                    "technical": 0.30,
+                    "fundamental": 0.35,
+                    "sentiment": 0.15,
+                    "macro": 0.20,
+                },
+                RiskProfile.AGRESSIVO: {
+                    "technical": 0.40,
+                    "fundamental": 0.25,
+                    "sentiment": 0.20,
+                    "macro": 0.15,
+                },
+            }
+        )
+```
+
+---
+
+## 2. Score Aggregator (score_aggregator.py)
+
+O agregador recebe os scores de cada pilar e combina usando os pesos do perfil do ativo, ajustados pelo perfil de risco do usuário.
+
+```python
+from typing import Dict, Optional
+from dataclasses import dataclass
+
+
+@dataclass
+class PillarScore:
+    name: str
+    score: float           # 0-100
+    weight: float          # Peso aplicado
+    weighted_score: float  # score * weight
+    indicators_detail: Dict[str, float]  # Score individual de cada indicador
+
+
+@dataclass
+class AggregatedScore:
+    final_score: float                    # 0-100
+    pillar_scores: Dict[str, PillarScore]
+    recommendation: str                   # MANTER, RETIRAR, REBALANCEAR
+    confidence: float                     # 0-100
+    reasons: list[str]                    # Top razões legíveis
+    risks: list[str]                      # Riscos identificados
+    circuit_breaker_triggered: Optional[str]  # Se alguma regra absoluta foi ativada
+
+
+class ScoreAggregator:
+
+    def aggregate(
+        self,
+        pillar_raw_scores: Dict[str, float],
+        profile: "AssetProfile",
+        user_risk: "RiskProfile",
+    ) -> AggregatedScore:
+        """
+        1. Pega os scores brutos de cada pilar (0-100)
+        2. Aplica os pesos ajustados pelo perfil de risco
+        3. Soma ponderada = score final
+        4. Aplica regras de decisão
+        """
+
+        # Pega os pesos ajustados pelo perfil de risco do usuário
+        weights = profile.risk_adjustments.get(user_risk)
+        if not weights:
+            # Fallback para pesos base
+            weights = {name: p.base_weight for name, p in profile.pillars.items()}
+
+        # Normaliza pesos para somar 1.0 (segurança)
+        total_weight = sum(weights.values())
+        normalized_weights = {k: v / total_weight for k, v in weights.items()}
+
+        # Calcula score ponderado
+        pillar_details = {}
+        final_score = 0.0
+
+        for pillar_name, raw_score in pillar_raw_scores.items():
+            weight = normalized_weights.get(pillar_name, 0)
+            weighted = raw_score * weight
+            final_score += weighted
+
+            pillar_details[pillar_name] = PillarScore(
+                name=profile.pillars[pillar_name].name if pillar_name in profile.pillars else pillar_name,
+                score=round(raw_score, 2),
+                weight=round(weight, 4),
+                weighted_score=round(weighted, 2),
+                indicators_detail={},  # Preenchido pelo analyzer
+            )
+
+        # Decisão
+        recommendation, confidence = self._decide(final_score)
+
+        return AggregatedScore(
+            final_score=round(final_score, 2),
+            pillar_scores=pillar_details,
+            recommendation=recommendation,
+            confidence=round(confidence, 2),
+            reasons=[],   # Preenchido pelo engine
+            risks=[],     # Preenchido pelo engine
+            circuit_breaker_triggered=None,
+        )
+
+    def _decide(self, score: float) -> tuple[str, float]:
+        """
+        Decisão com 3 faixas e zona de transição suave.
+        Não é um corte binário — a confiança varia.
+        """
+        if score >= 65:
+            return "MANTER", min(50 + (score - 65) * 1.43, 99)
+            # Confiança: 50% em score 65, escala até 99% em score 100
+        elif score <= 35:
+            return "RETIRAR", min(50 + (35 - score) * 1.43, 99)
+            # Confiança: 50% em score 35, escala até 99% em score 0
+        else:
+            # Zona cinzenta: REBALANCEAR
+            distance_from_center = abs(score - 50)
+            return "REBALANCEAR", 30 + distance_from_center * 1.3
+            # Confiança menor na zona cinzenta (30% a 49.5%)
+```
+
+---
+
+## 3. Circuit Breakers (circuit_breakers.py)
+
+Regras absolutas que SOBRESCREVEM o score, independente dos indicadores.
+
+```python
+from dataclasses import dataclass
+from typing import Optional
+from datetime import datetime, timedelta
+
+
+@dataclass
+class CircuitBreakerResult:
+    triggered: bool
+    rule_id: str
+    forced_recommendation: str  # RETIRAR ou REBALANCEAR (nunca força MANTER)
+    reason: str
+    severity: str  # "critical" ou "warning"
+
+
+class CircuitBreakers:
+
+    def check_all(self, asset_data: dict, profile_rules: list[str]) -> Optional[CircuitBreakerResult]:
+        """
+        Executa todos os circuit breakers aplicáveis ao perfil.
+        Retorna o primeiro que disparar (ordem de severidade).
+        """
+
+        checks = {
+            "stop_loss_15pct": self._check_stop_loss_15,
+            "stop_loss_25pct": self._check_stop_loss_25,
+            "take_profit_50pct": self._check_take_profit_50,
+            "take_profit_100pct": self._check_take_profit_100,
+            "negative_return_6months": self._check_negative_6m,
+            "dy_drop_30pct": self._check_dy_drop,
+            "vacancia_critica_30pct": self._check_vacancia,
+            "stablecoin_depeg": self._check_stablecoin_depeg,
+            "earnings_miss_consecutive": self._check_earnings_miss,
+            "cambio_loss_override": self._check_cambio_loss,
+            "company_fraud_alert": self._check_fraud,
+            "exchange_hack_alert": self._check_exchange_hack,
+            "regulatory_ban": self._check_regulatory_ban,
+            "gestora_red_flag": self._check_gestora,
+            "single_tenant_risk": self._check_single_tenant,
+            "network_congestion_critical": self._check_network_congestion,
+        }
+
+        # Roda apenas os circuit breakers definidos no perfil, em ordem
+        for rule_id in profile_rules:
+            check_fn = checks.get(rule_id)
+            if check_fn:
+                result = check_fn(asset_data)
+                if result and result.triggered:
+                    return result
+
+        return None
+
+    def _check_stop_loss_15(self, data: dict) -> CircuitBreakerResult:
+        return_pct = data.get("return_pct", 0)
+        if return_pct <= -15:
+            return CircuitBreakerResult(
+                triggered=True,
+                rule_id="stop_loss_15pct",
+                forced_recommendation="RETIRAR",
+                reason=f"Ativo acumula perda de {return_pct:.1f}% sobre o preço médio. "
+                       f"Stop loss de proteção ativado em -15%.",
+                severity="critical",
+            )
+        return CircuitBreakerResult(triggered=False, rule_id="stop_loss_15pct",
+                                     forced_recommendation="", reason="", severity="")
+
+    def _check_stop_loss_25(self, data: dict) -> CircuitBreakerResult:
+        return_pct = data.get("return_pct", 0)
+        if return_pct <= -25:
+            return CircuitBreakerResult(
+                triggered=True,
+                rule_id="stop_loss_25pct",
+                forced_recommendation="RETIRAR",
+                reason=f"Ativo acumula perda de {return_pct:.1f}%. "
+                       f"Stop loss para criptoativos ativado em -25%.",
+                severity="critical",
+            )
+        return CircuitBreakerResult(triggered=False, rule_id="stop_loss_25pct",
+                                     forced_recommendation="", reason="", severity="")
+
+    def _check_take_profit_50(self, data: dict) -> CircuitBreakerResult:
+        return_pct = data.get("return_pct", 0)
+        if return_pct >= 50:
+            return CircuitBreakerResult(
+                triggered=True,
+                rule_id="take_profit_50pct",
+                forced_recommendation="REBALANCEAR",
+                reason=f"Ativo acumula ganho de {return_pct:.1f}%. "
+                       f"Considere realização parcial de lucro.",
+                severity="warning",
+            )
+        return CircuitBreakerResult(triggered=False, rule_id="take_profit_50pct",
+                                     forced_recommendation="", reason="", severity="")
+
+    def _check_dy_drop(self, data: dict) -> CircuitBreakerResult:
+        dy_change_12m = data.get("dy_change_12m_pct", 0)
+        if dy_change_12m <= -30:
+            return CircuitBreakerResult(
+                triggered=True,
+                rule_id="dy_drop_30pct",
+                forced_recommendation="RETIRAR",
+                reason=f"Dividend Yield caiu {abs(dy_change_12m):.0f}% nos últimos 12 meses. "
+                       f"Fundamento do FII comprometido.",
+                severity="critical",
+            )
+        return CircuitBreakerResult(triggered=False, rule_id="dy_drop_30pct",
+                                     forced_recommendation="", reason="", severity="")
+
+    def _check_vacancia(self, data: dict) -> CircuitBreakerResult:
+        vacancia = data.get("vacancia_fisica_pct", 0)
+        if vacancia >= 30:
+            return CircuitBreakerResult(
+                triggered=True,
+                rule_id="vacancia_critica_30pct",
+                forced_recommendation="RETIRAR",
+                reason=f"Vacância física de {vacancia:.0f}% — nível crítico. "
+                       f"Risco elevado de corte nos rendimentos.",
+                severity="critical",
+            )
+        return CircuitBreakerResult(triggered=False, rule_id="vacancia_critica_30pct",
+                                     forced_recommendation="", reason="", severity="")
+
+    # ... implementar os demais circuit breakers seguindo o mesmo padrão
+```
+
+---
+
+## 4. Engine Orquestrador (engine.py)
+
+```python
+class RecommendationEngine:
+    """
+    Fluxo:
+    1. Identifica a classe do ativo
+    2. Carrega o perfil correspondente
+    3. Roda circuit breakers primeiro (se disparar, retorna imediato)
+    4. Calcula score de cada pilar usando o analyzer do perfil
+    5. Agrega scores com pesos ajustados pelo perfil de risco do usuário
+    6. Gera razões legíveis em português
+    7. Retorna recomendação final
+    """
+
+    def __init__(self):
+        self.analyzers = {
+            AssetClass.ACAO_BR: AcaoBRAnalyzer(),
+            AssetClass.ACAO_US: AcaoUSAnalyzer(),
+            AssetClass.FII: FIIAnalyzer(),
+            AssetClass.CRIPTO: CriptoAnalyzer(),
+            AssetClass.ETF: ETFAnalyzer(),
+            AssetClass.RENDA_FIXA: RendaFixaAnalyzer(),
+        }
+        self.aggregator = ScoreAggregator()
+        self.circuit_breakers = CircuitBreakers()
+        self.reason_generator = ReasonGenerator()  # Converte scores em texto legível
+
+    async def analyze(
+        self,
+        asset: "Asset",
+        user_risk: RiskProfile,
+        market_data: dict,
+        fundamental_data: dict,
+        sentiment_data: dict,
+        context_data: dict,
+    ) -> AggregatedScore:
+
+        # 1. Pega o analyzer certo
+        analyzer = self.analyzers.get(asset.asset_type)
+        if not analyzer:
+            raise ValueError(f"Classe de ativo não suportada: {asset.asset_type}")
+
+        profile = analyzer.get_profile()
+
+        # 2. Circuit breakers primeiro (podem curto-circuitar tudo)
+        asset_data = self._build_asset_data(asset, market_data)
+        cb_result = self.circuit_breakers.check_all(asset_data, profile.circuit_breakers)
+
+        if cb_result and cb_result.triggered:
+            return AggregatedScore(
+                final_score=0 if cb_result.forced_recommendation == "RETIRAR" else 50,
+                pillar_scores={},
+                recommendation=cb_result.forced_recommendation,
+                confidence=95,  # Alta confiança em circuit breakers
+                reasons=[cb_result.reason],
+                risks=[],
+                circuit_breaker_triggered=cb_result.rule_id,
+            )
+
+        # 3. Calcula scores de cada pilar
+        pillar_scores = {}
+        for pillar_name in profile.pillars:
+            if pillar_name == "technical":
+                pillar_scores[pillar_name] = analyzer.compute_technical_score(market_data)
+            elif pillar_name == "fundamental":
+                pillar_scores[pillar_name] = analyzer.compute_fundamental_score(fundamental_data)
+            elif pillar_name == "sentiment":
+                pillar_scores[pillar_name] = analyzer.compute_sentiment_score(sentiment_data)
+            elif pillar_name == "macro":
+                pillar_scores[pillar_name] = analyzer.compute_context_score(context_data)
+            elif pillar_name == "onchain":
+                pillar_scores[pillar_name] = analyzer.compute_onchain_score(context_data)
+
+        # 4. Agrega
+        result = self.aggregator.aggregate(pillar_scores, profile, user_risk)
+
+        # 5. Gera razões legíveis
+        result.reasons = self.reason_generator.generate_reasons(
+            pillar_scores, profile, result.recommendation
+        )
+        result.risks = self.reason_generator.generate_risks(
+            pillar_scores, profile, asset_data
+        )
+
+        return result
+```
+
+---
+
+## 5. Modelo de Banco — Nova Tabela de Histórico
+
+Adicionar tabela para rastrear recomendações ao longo do tempo (prepara terreno para backtesting futuro).
+
+```python
+# models/recommendation_history.py
+
+class RecommendationHistory(Base):
+    __tablename__ = "recommendation_history"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    asset_id = Column(UUID, ForeignKey("assets.id"), nullable=False)
+    recommendation = Column(Enum("MANTER", "RETIRAR", "REBALANCEAR"), nullable=False)
+    confidence = Column(Numeric(5, 2), nullable=False)
+    final_score = Column(Numeric(5, 2), nullable=False)
+    technical_score = Column(Numeric(5, 2))
+    fundamental_score = Column(Numeric(5, 2))
+    sentiment_score = Column(Numeric(5, 2))
+    macro_score = Column(Numeric(5, 2))
+    onchain_score = Column(Numeric(5, 2))  # Null para não-cripto
+    circuit_breaker_triggered = Column(String, nullable=True)
+    reasons = Column(JSON)  # Array de strings
+    risks = Column(JSON)    # Array de strings
+    price_at_recommendation = Column(Numeric(14, 4), nullable=False)
+    analyzed_at = Column(DateTime, nullable=False, default=func.now())
+
+    # Para backtesting futuro:
+    price_after_7d = Column(Numeric(14, 4), nullable=True)
+    price_after_30d = Column(Numeric(14, 4), nullable=True)
+    price_after_90d = Column(Numeric(14, 4), nullable=True)
+    was_correct = Column(Boolean, nullable=True)
+    # Preenchido retroativamente pelo job de backtesting
+```
+
+---
+
+## 6. Endpoint Atualizado
+
+O endpoint de recomendação agora retorna dados mais ricos:
+
+```python
+# routers/recommendations.py
+
+@router.get("/assets/{asset_id}/recommendation")
+async def get_recommendation(
+    asset_id: UUID,
+    force_refresh: bool = Query(False),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Retorna recomendação detalhada para um ativo.
+    Se force_refresh=true, recalcula em tempo real.
+    Se não, retorna a última análise cacheada (máximo 24h).
+    """
+    # ... implementação
+    return {
+        "asset": { ... },
+        "recommendation": {
+            "action": result.recommendation,
+            "confidence": result.confidence,
+            "final_score": result.final_score,
+            "circuit_breaker": result.circuit_breaker_triggered,
+            "pillar_scores": {
+                name: {
+                    "label": ps.name,
+                    "score": ps.score,
+                    "weight": ps.weight,
+                    "weighted_score": ps.weighted_score,
+                }
+                for name, ps in result.pillar_scores.items()
+            },
+            "reasons": result.reasons,
+            "risks": result.risks,
+        },
+        "profile_applied": {
+            "asset_class": asset.asset_type,
+            "user_risk": current_user.risk_profile,
+            "weights_used": { ... },
+        },
+        "analyzed_at": "2026-03-03T19:00:00-03:00",
+    }
+```
+
+---
+
+## Resumo das Mudanças vs. Prompt Original
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Pesos de análise | Fixos 40/35/25 para tudo | Dinâmicos por classe de ativo + perfil de risco |
+| Pilares | 3 (técnico, fundamental, sentimento) | 4-5 dependendo da classe (+ macro, + on-chain para cripto) |
+| Indicadores FII | Mesmos de ação | Específicos: vacância, DY mensal, P/VP patrimonial, spread sobre Selic |
+| Indicadores Cripto | Mesmos de ação | Específicos: Fear & Greed, funding rate, exchange netflow, MVRV, dominância BTC |
+| Indicadores Macro BR | Não existiam | Selic, IPCA, câmbio, risco-país (EMBI+) |
+| Circuit Breakers | 4 regras genéricas | 16+ regras específicas por classe |
+| Confiança | Linear simples | Curva suave com zona cinzenta explícita |
+| Histórico | Não existia | Tabela dedicada com preços futuros para backtesting |
+| Extensibilidade | Monolítico | Plugin pattern — adicionar nova classe = criar 1 arquivo |

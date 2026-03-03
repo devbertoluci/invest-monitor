@@ -52,7 +52,7 @@ Full-stack investment portfolio monitoring application with real-time analysis, 
 - JWT authentication (register/login)
 - Portfolio CRUD management
 - Asset tracking (ACAO_BR, ACAO_US, FII, CRIPTO, RENDA_FIXA, ETF)
-- Recommendation engine (MANTER/RETIRAR/REBALANCEAR) with 3-pillar analysis
+- Adaptive recommendation engine (MANTER/RETIRAR/REBALANCEAR) with per-asset-class profiles
 - Risk reporting (Sharpe ratio, volatility, concentration)
 - Alert system (price targets, stop loss, take profit)
 - Command palette navigation (Cmd+K)
@@ -69,9 +69,34 @@ Full-stack investment portfolio monitoring application with real-time analysis, 
 - Email: demo@investmonitor.com
 - Password: demo123
 
-## Recommendation Engine
-Score = (technical * weight) + (fundamental * weight) + (sentiment * weight)
-- score >= 65 → MANTER
-- score <= 35 → RETIRAR
-- else → REBALANCEAR
-Weights adjusted by user risk profile (CONSERVADOR/MODERADO/AGRESSIVO)
+## Recommendation Engine (Adaptive)
+Located in `server/recommendation-engine/`:
+- **types.ts** - Core types (IndicatorWeight, PillarConfig, AssetProfile, etc.)
+- **profiles.ts** - 6 asset-class profiles (ACAO_BR, ACAO_US, FII, CRIPTO, ETF, RENDA_FIXA)
+- **analyzers.ts** - Pillar-level score computation with indicator-level detail
+- **circuit-breakers.ts** - 18 circuit breaker rules (stop loss, take profit, DY drop, etc.)
+- **score-aggregator.ts** - Weighted score aggregation with risk-adjusted weights
+- **engine.ts** - Main orchestrator
+
+### Pillars
+- **Technical** (RSI, MACD, Bollinger, MMs, Volume, ADX)
+- **Fundamental** (P/L, P/VP, ROE, DY, Debt — class-specific)
+- **Sentiment** (Market trend, sector momentum, fear/greed)
+- **Macro** (Selic, IPCA, currency, risk premium)
+- **On-Chain** (Crypto only: exchange flow, whale activity, funding rate)
+
+### Decision Logic
+Score = Σ (pillar_score × risk_adjusted_weight)
+- score >= 65 → MANTER (confidence scales 50-99%)
+- score <= 35 → RETIRAR (confidence scales 50-99%)
+- else → REBALANCEAR (confidence 30-49.5%)
+
+### Circuit Breakers (override scoring)
+- stop_loss_15pct / stop_loss_25pct (crypto) → RETIRAR
+- take_profit_50pct / take_profit_100pct (crypto) → REBALANCEAR
+- dy_drop_30pct, vacancia_critica, credit_downgrade, etc.
+
+### Risk-Adjusted Weights
+Each asset class has 3 weight profiles (CONSERVADOR/MODERADO/AGRESSIVO).
+Example ACAO_BR Moderado: technical 30%, fundamental 35%, sentiment 15%, macro 20%
+Example FII Conservador: technical 10%, fundamental 55%, sentiment 5%, macro 30%

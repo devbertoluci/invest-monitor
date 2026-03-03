@@ -113,7 +113,18 @@ function PortfolioRecommendations({ portfolio }: { portfolio: Portfolio }) {
               <ScoreBar label="Tecnica" value={rec.recommendation.technicalScore} />
               <ScoreBar label="Fundamentalista" value={rec.recommendation.fundamentalScore} />
               <ScoreBar label="Sentimento" value={rec.recommendation.sentimentScore} />
+              <ScoreBar label="Macro" value={rec.recommendation.macroScore} />
+              {rec.recommendation.onchainScore !== undefined && (
+                <ScoreBar label="On-Chain" value={rec.recommendation.onchainScore} />
+              )}
             </div>
+            {rec.recommendation.circuitBreakerTriggered && (
+              <div className="mt-2 px-2 py-1.5 rounded bg-red-500/10 border border-red-500/20" data-testid="circuit-breaker-alert">
+                <span className="text-[10px] font-mono text-red-400">
+                  ⚡ Circuit Breaker: {rec.recommendation.circuitBreakerTriggered.replace(/_/g, " ")}
+                </span>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
               <div>
