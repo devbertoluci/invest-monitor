@@ -1,0 +1,1386 @@
+# Prompt Replit Agent — Melhoria #2: Módulo de Backtesting
+
+> Este prompt ADICIONA um módulo novo ao sistema existente.
+> Depende da Melhoria #1 (Motor de Recomendação Adaptativo) já implementada.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+Implementar um módulo completo de backtesting que roda as regras de recomendação contra dados históricos, mede a qualidade das decisões, e fornece ao usuário métricas concretas de performance do sistema. Sem isso, o motor de recomendação opera no escuro — não há como saber se os conselhos são bons.
+
+---
+
+## Arquitetura do Módulo
+
+### Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── backtesting/
+│   │   ├── __init__.py
+│   │   ├── backtester.py              # Orquestrador principal
+│   │   ├── data_loader.py             # Carrega dados históricos
+│   │   ├── simulation_runner.py       # Executa simulação período a período
+│   │   ├── trade_simulator.py         # Simula entradas/saídas e calcula P&L
+│   │   ├── metrics_calculator.py      # Calcula métricas de performance
+│   │   ├── benchmark_comparator.py    # Compara resultado vs benchmarks
+│   │   ├── report_generator.py        # Gera relatório legível
+│   │   └── models.py                  # Dataclasses do módulo
+├── tasks/
+│   ├── backtest_tasks.py              # Tasks Celery para backtesting assíncrono
+├── routers/
+│   ├── backtesting.py                 # Endpoints da API
+├── models/
+│   ├── backtest_run.py                # Modelo de banco para runs de backtest
+│   └── backtest_trade.py              # Modelo de banco para trades simulados
+```
+
+---
+
+## 1. Modelos de Dados
+
+### Dataclasses do Módulo (backtesting/models.py)
+
+```python
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from enum import Enum
+from typing import Optional
+from uuid import UUID
+
+
+class TradeAction(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+    HOLD = "HOLD"
+
+
+class BacktestStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+@dataclass
+class BacktestConfig:
+    """Configuração de uma rodada de backtest."""
+    portfolio_id: UUID
+    start_date: date
+    end_date: date
+    initial_capital: float
+    analysis_frequency: str = "weekly"
+    # "daily", "weekly", "biweekly", "monthly"
+    include_transaction_costs: bool = True
+    transaction_cost_pct: float = 0.03
+    # Custo por operação em % (corretagem + emolumentos B3)
+    include_slippage: bool = True
+    slippage_pct: float = 0.05
+    # Slippage estimado em %
+    include_taxes: bool = True
+    # Aplicar regras tributárias BR
+    benchmark_tickers: list[str] = field(default_factory=lambda: ["^BVSP", "^GSPC", "CDI"])
+    # Ibovespa, S&P 500, CDI como benchmarks
+    risk_profile_override: Optional[str] = None
+    # Se None, usa o perfil do usuário
+    rebalance_on_recommendation: bool = True
+    # Se True, executa a recomendação automaticamente na simulação
+
+
+@dataclass
+class SimulatedTrade:
+    """Um trade individual dentro da simulação."""
+    trade_id: str
+    date: date
+    ticker: str
+    action: TradeAction
+    quantity: float
+    price: float
+    total_value: float
+    transaction_cost: float
+    slippage_cost: float
+    tax_amount: float
+    net_value: float
+    recommendation_score: float
+    recommendation_confidence: float
+    reason: str
+
+
+@dataclass
+class PortfolioSnapshot:
+    """Estado da carteira em um ponto no tempo."""
+    date: date
+    total_value: float
+    cash_balance: float
+    invested_value: float
+    unrealized_pnl: float
+    realized_pnl: float
+    positions: dict[str, "PositionSnapshot"]
+
+
+@dataclass
+class PositionSnapshot:
+    """Estado de uma posição individual."""
+    ticker: str
+    quantity: float
+    avg_price: float
+    current_price: float
+    market_value: float
+    unrealized_pnl: float
+    unrealized_pnl_pct: float
+    current_recommendation: str
+    current_score: float
+
+
+@dataclass
+class BacktestMetrics:
+    """Métricas consolidadas da simulação."""
+    # Retorno
+    total_return_pct: float
+    annualized_return_pct: float
+    total_return_brl: float
+
+    # Risco
+    max_drawdown_pct: float
+    max_drawdown_duration_days: int
+    volatility_annualized: float
+    downside_deviation: float
+
+    # Risco-Retorno
+    sharpe_ratio: float
+    sortino_ratio: float
+    calmar_ratio: float
+
+    # Qualidade das Recomendações
+    total_recommendations: int
+    correct_recommendations: int
+    accuracy_pct: float
+    avg_gain_on_correct: float
+    avg_loss_on_incorrect: float
+    profit_factor: float
+    # Soma dos ganhos / soma das perdas
+
+    # Recomendações por tipo
+    total_manter: int
+    correct_manter: int
+    accuracy_manter_pct: float
+    total_retirar: int
+    correct_retirar: int
+    accuracy_retirar_pct: float
+    total_rebalancear: int
+
+    # Trades
+    total_trades: int
+    winning_trades: int
+    losing_trades: int
+    win_rate_pct: float
+    avg_holding_period_days: float
+    best_trade_pct: float
+    worst_trade_pct: float
+    total_transaction_costs: float
+    total_taxes_paid: float
+
+    # vs Benchmark
+    benchmark_comparisons: dict[str, "BenchmarkComparison"]
+
+
+@dataclass
+class BenchmarkComparison:
+    """Comparação de performance contra um benchmark."""
+    benchmark_name: str
+    benchmark_ticker: str
+    benchmark_return_pct: float
+    alpha_pct: float
+    # Retorno da estratégia - retorno do benchmark
+    beta: float
+    correlation: float
+    information_ratio: float
+    tracking_error: float
+    periods_outperformed: int
+    periods_underperformed: int
+    outperformance_rate_pct: float
+
+
+@dataclass
+class BacktestResult:
+    """Resultado completo de um backtest."""
+    config: BacktestConfig
+    status: BacktestStatus
+    metrics: BacktestMetrics
+    trades: list[SimulatedTrade]
+    snapshots: list[PortfolioSnapshot]
+    # Um snapshot por período (diário/semanal/mensal)
+    equity_curve: list[dict]
+    # [{"date": "2025-01-01", "value": 100000, "benchmark_ibov": 100000, ...}]
+    drawdown_curve: list[dict]
+    # [{"date": "2025-01-01", "drawdown_pct": -3.2}]
+    recommendation_log: list[dict]
+    # Log completo de cada recomendação gerada durante o backtest
+    started_at: datetime
+    completed_at: Optional[datetime]
+    duration_seconds: float
+    error_message: Optional[str] = None
+```
+
+---
+
+## 2. Data Loader (data_loader.py)
+
+Responsável por carregar e preparar dados históricos para a simulação.
+
+```python
+class HistoricalDataLoader:
+    """
+    Carrega dados históricos de múltiplas fontes com fallback.
+    Cache agressivo para não bater rate limit em backtests longos.
+    """
+
+    def __init__(self, cache_dir: str = "/tmp/backtest_cache"):
+        self.cache_dir = cache_dir
+        self.sources = [
+            YFinanceSource(),
+            BrapiSource(),      # Fallback para ações BR
+        ]
+
+    async def load_price_history(
+        self,
+        ticker: str,
+        start_date: date,
+        end_date: date,
+        interval: str = "1d",
+    ) -> "PriceHistory":
+        """
+        Retorna histórico de preços OHLCV.
+        Tenta cache local primeiro, depois fontes externas.
+
+        Retorno:
+        PriceHistory com campos:
+            dates: list[date]
+            open: list[float]
+            high: list[float]
+            low: list[float]
+            close: list[float]
+            volume: list[int]
+            adjusted_close: list[float]
+        """
+        # 1. Verificar cache
+        cached = self._check_cache(ticker, start_date, end_date, interval)
+        if cached:
+            return cached
+
+        # 2. Tentar fontes em ordem
+        for source in self.sources:
+            try:
+                data = await source.fetch(ticker, start_date, end_date, interval)
+                if data and len(data.dates) > 0:
+                    self._save_cache(ticker, start_date, end_date, interval, data)
+                    return data
+            except Exception as e:
+                logger.warning(f"Fonte {source.__class__.__name__} falhou para {ticker}: {e}")
+                continue
+
+        raise DataNotAvailableError(f"Não foi possível carregar dados para {ticker}")
+
+    async def load_fundamental_history(
+        self,
+        ticker: str,
+        start_date: date,
+        end_date: date,
+    ) -> list["FundamentalSnapshot"]:
+        """
+        Retorna snapshots trimestrais de dados fundamentalistas.
+        Para cada trimestre no período: P/L, P/VP, ROE, DY, dívida, receita.
+        """
+        pass
+
+    async def load_benchmark_history(
+        self,
+        benchmark_ticker: str,
+        start_date: date,
+        end_date: date,
+    ) -> "PriceHistory":
+        """Carrega dados do benchmark (Ibovespa, S&P 500, CDI acumulado)."""
+        if benchmark_ticker == "CDI":
+            return await self._load_cdi_history(start_date, end_date)
+        return await self.load_price_history(benchmark_ticker, start_date, end_date)
+
+    async def load_macro_history(
+        self,
+        start_date: date,
+        end_date: date,
+    ) -> list["MacroSnapshot"]:
+        """
+        Retorna snapshots mensais de dados macroeconômicos.
+        Selic, IPCA, câmbio, EMBI+.
+        Fonte: Banco Central do Brasil (SGS API) + FRED (dados US).
+        """
+        pass
+
+    async def load_sentiment_history(
+        self,
+        start_date: date,
+        end_date: date,
+    ) -> list["SentimentSnapshot"]:
+        """
+        Retorna snapshots diários de sentimento.
+        Fear & Greed Index, VIX.
+        """
+        pass
+
+    # ── Cache ──
+
+    def _cache_key(self, ticker, start, end, interval):
+        return f"{ticker}_{start}_{end}_{interval}.parquet"
+
+    def _check_cache(self, ticker, start, end, interval):
+        """Retorna dados do cache se existirem e forem recentes (< 24h)."""
+        pass
+
+    def _save_cache(self, ticker, start, end, interval, data):
+        """Salva dados em Parquet para cache local."""
+        pass
+```
+
+---
+
+## 3. Simulation Runner (simulation_runner.py)
+
+O coração do backtest. Itera período a período, roda o motor de recomendação com dados "point-in-time" (sem lookahead bias), e registra tudo.
+
+```python
+class SimulationRunner:
+    """
+    Executa a simulação walk-forward.
+
+    REGRA CRÍTICA: Zero lookahead bias.
+    Em cada ponto da simulação, o motor de recomendação só tem acesso
+    a dados que existiriam naquela data. Nenhum dado futuro é usado.
+    """
+
+    def __init__(
+        self,
+        engine: "RecommendationEngine",
+        data_loader: "HistoricalDataLoader",
+        trade_simulator: "TradeSimulator",
+    ):
+        self.engine = engine
+        self.data_loader = data_loader
+        self.trade_simulator = trade_simulator
+
+    async def run(self, config: BacktestConfig) -> BacktestResult:
+        """
+        Fluxo principal:
+        1. Carrega todos os dados históricos necessários
+        2. Define pontos de análise (datas em que o motor roda)
+        3. Para cada ponto:
+           a. Recorta dados até aquela data (point-in-time)
+           b. Roda motor de recomendação para cada ativo
+           c. Se rebalance_on_recommendation=True, executa trades
+           d. Registra snapshot da carteira
+        4. Calcula métricas finais
+        """
+
+        started_at = datetime.now()
+
+        # 1. Carrega dados
+        assets = await self._load_portfolio_assets(config.portfolio_id)
+        price_data = {}
+        fundamental_data = {}
+        macro_data = None
+        sentiment_data = None
+
+        for asset in assets:
+            price_data[asset.ticker] = await self.data_loader.load_price_history(
+                asset.ticker, config.start_date, config.end_date
+            )
+            fundamental_data[asset.ticker] = await self.data_loader.load_fundamental_history(
+                asset.ticker, config.start_date, config.end_date
+            )
+
+        macro_data = await self.data_loader.load_macro_history(
+            config.start_date, config.end_date
+        )
+        sentiment_data = await self.data_loader.load_sentiment_history(
+            config.start_date, config.end_date
+        )
+
+        benchmark_data = {}
+        for bm in config.benchmark_tickers:
+            benchmark_data[bm] = await self.data_loader.load_benchmark_history(
+                bm, config.start_date, config.end_date
+            )
+
+        # 2. Define pontos de análise
+        analysis_dates = self._generate_analysis_dates(
+            config.start_date, config.end_date, config.analysis_frequency
+        )
+
+        # 3. Estado inicial
+        portfolio_state = self.trade_simulator.initialize(
+            assets=assets,
+            initial_capital=config.initial_capital,
+            start_date=config.start_date,
+            price_data=price_data,
+        )
+
+        snapshots = []
+        all_trades = []
+        recommendation_log = []
+        equity_curve = []
+        drawdown_curve = []
+        peak_value = config.initial_capital
+
+        # 4. Loop principal
+        for analysis_date in analysis_dates:
+
+            # 4a. Recorta dados point-in-time (ZERO lookahead)
+            pit_prices = {
+                ticker: self._slice_until(data, analysis_date)
+                for ticker, data in price_data.items()
+            }
+            pit_fundamentals = {
+                ticker: self._slice_until(data, analysis_date)
+                for ticker, data in fundamental_data.items()
+            }
+            pit_macro = self._slice_until(macro_data, analysis_date)
+            pit_sentiment = self._slice_until(sentiment_data, analysis_date)
+
+            # 4b. Roda motor para cada ativo
+            recommendations = {}
+            for asset in assets:
+                if asset.ticker not in pit_prices:
+                    continue
+
+                try:
+                    market_data = self._build_market_data(
+                        asset.ticker, pit_prices[asset.ticker]
+                    )
+                    fund_data = self._build_fundamental_data(
+                        asset.ticker, pit_fundamentals.get(asset.ticker)
+                    )
+                    sent_data = self._build_sentiment_data(pit_sentiment)
+                    ctx_data = self._build_context_data(pit_macro, pit_prices)
+
+                    risk_profile = (
+                        RiskProfile(config.risk_profile_override)
+                        if config.risk_profile_override
+                        else await self._get_user_risk(config.portfolio_id)
+                    )
+
+                    result = await self.engine.analyze(
+                        asset=asset,
+                        user_risk=risk_profile,
+                        market_data=market_data,
+                        fundamental_data=fund_data,
+                        sentiment_data=sent_data,
+                        context_data=ctx_data,
+                    )
+                    recommendations[asset.ticker] = result
+
+                    recommendation_log.append({
+                        "date": analysis_date.isoformat(),
+                        "ticker": asset.ticker,
+                        "action": result.recommendation,
+                        "score": result.final_score,
+                        "confidence": result.confidence,
+                        "circuit_breaker": result.circuit_breaker_triggered,
+                        "reasons": result.reasons[:3],
+                    })
+
+                except Exception as e:
+                    logger.error(f"Erro analisando {asset.ticker} em {analysis_date}: {e}")
+                    continue
+
+            # 4c. Executa trades se configurado
+            if config.rebalance_on_recommendation:
+                new_trades = self.trade_simulator.execute_recommendations(
+                    portfolio_state=portfolio_state,
+                    recommendations=recommendations,
+                    current_date=analysis_date,
+                    prices={t: self._get_price_at(pit_prices[t], analysis_date) for t in pit_prices},
+                    config=config,
+                )
+                all_trades.extend(new_trades)
+
+            # 4d. Atualiza snapshot
+            current_prices = {
+                t: self._get_price_at(pit_prices[t], analysis_date)
+                for t in pit_prices
+                if self._get_price_at(pit_prices[t], analysis_date) is not None
+            }
+            snapshot = self.trade_simulator.take_snapshot(
+                portfolio_state, analysis_date, current_prices, recommendations
+            )
+            snapshots.append(snapshot)
+
+            # Equity curve
+            total_value = snapshot.total_value
+            peak_value = max(peak_value, total_value)
+            drawdown = ((total_value - peak_value) / peak_value) * 100
+
+            eq_point = {
+                "date": analysis_date.isoformat(),
+                "value": round(total_value, 2),
+            }
+            for bm_ticker, bm_data in benchmark_data.items():
+                bm_price = self._get_price_at(bm_data, analysis_date)
+                bm_start = self._get_price_at(bm_data, config.start_date)
+                if bm_price and bm_start:
+                    bm_value = config.initial_capital * (bm_price / bm_start)
+                    eq_point[f"benchmark_{bm_ticker}"] = round(bm_value, 2)
+
+            equity_curve.append(eq_point)
+            drawdown_curve.append({
+                "date": analysis_date.isoformat(),
+                "drawdown_pct": round(drawdown, 2),
+            })
+
+        # 5. Calcula métricas
+        metrics = MetricsCalculator().calculate(
+            snapshots=snapshots,
+            trades=all_trades,
+            recommendation_log=recommendation_log,
+            equity_curve=equity_curve,
+            benchmark_data=benchmark_data,
+            config=config,
+        )
+
+        completed_at = datetime.now()
+
+        return BacktestResult(
+            config=config,
+            status=BacktestStatus.COMPLETED,
+            metrics=metrics,
+            trades=all_trades,
+            snapshots=snapshots,
+            equity_curve=equity_curve,
+            drawdown_curve=drawdown_curve,
+            recommendation_log=recommendation_log,
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_seconds=(completed_at - started_at).total_seconds(),
+        )
+
+    def _generate_analysis_dates(
+        self, start: date, end: date, frequency: str
+    ) -> list[date]:
+        """Gera as datas em que o motor de recomendação roda."""
+        dates = []
+        current = start
+        delta_map = {
+            "daily": timedelta(days=1),
+            "weekly": timedelta(weeks=1),
+            "biweekly": timedelta(weeks=2),
+            "monthly": timedelta(days=30),
+        }
+        delta = delta_map.get(frequency, timedelta(weeks=1))
+        while current <= end:
+            # Pula fins de semana (sábado=5, domingo=6)
+            if current.weekday() < 5:
+                dates.append(current)
+            current += delta
+        return dates
+
+    def _slice_until(self, data, until_date):
+        """Recorta dados históricos até a data informada. ZERO lookahead."""
+        # Implementar filtro que retorna apenas registros com date <= until_date
+        pass
+
+    def _get_price_at(self, price_history, target_date) -> Optional[float]:
+        """Retorna o preço de fechamento na data, ou o mais recente anterior."""
+        pass
+```
+
+---
+
+## 4. Trade Simulator (trade_simulator.py)
+
+Simula execução de trades com custos reais.
+
+```python
+class TradeSimulator:
+    """
+    Simula operações de compra e venda com:
+    - Custos de transação (corretagem + emolumentos)
+    - Slippage estimado
+    - Tributação brasileira realista
+    """
+
+    def initialize(self, assets, initial_capital, start_date, price_data) -> "PortfolioState":
+        """
+        Cria o estado inicial da carteira.
+        Se assets já têm posições, replica. Senão, começa com capital em caixa.
+        """
+        pass
+
+    def execute_recommendations(
+        self,
+        portfolio_state: "PortfolioState",
+        recommendations: dict[str, "AggregatedScore"],
+        current_date: date,
+        prices: dict[str, float],
+        config: BacktestConfig,
+    ) -> list[SimulatedTrade]:
+        """
+        Traduz recomendações em trades concretos:
+
+        RETIRAR + confidence >= 60:
+            → Vende 100% da posição
+
+        RETIRAR + confidence 40-59:
+            → Vende 50% da posição
+
+        REBALANCEAR + confidence >= 50:
+            → Vende 30% da posição (realização parcial)
+
+        MANTER:
+            → Não faz nada (hold)
+
+        Para cada trade, calcula:
+        - Preço de execução = preço de mercado ± slippage
+        - Custo de transação
+        - Imposto (se aplicável)
+        """
+        trades = []
+
+        for ticker, rec in recommendations.items():
+            position = portfolio_state.positions.get(ticker)
+            if not position or position.quantity <= 0:
+                continue
+
+            current_price = prices.get(ticker)
+            if not current_price:
+                continue
+
+            sell_quantity = 0
+
+            if rec.recommendation == "RETIRAR":
+                if rec.confidence >= 60:
+                    sell_quantity = position.quantity  # 100%
+                elif rec.confidence >= 40:
+                    sell_quantity = position.quantity * 0.5  # 50%
+
+            elif rec.recommendation == "REBALANCEAR":
+                if rec.confidence >= 50:
+                    sell_quantity = position.quantity * 0.3  # 30%
+
+            if sell_quantity > 0:
+                trade = self._execute_sell(
+                    portfolio_state=portfolio_state,
+                    ticker=ticker,
+                    quantity=sell_quantity,
+                    market_price=current_price,
+                    date=current_date,
+                    config=config,
+                    rec_score=rec.final_score,
+                    rec_confidence=rec.confidence,
+                    rec_reason=rec.reasons[0] if rec.reasons else "",
+                )
+                trades.append(trade)
+
+        return trades
+
+    def _execute_sell(
+        self,
+        portfolio_state,
+        ticker,
+        quantity,
+        market_price,
+        date,
+        config,
+        rec_score,
+        rec_confidence,
+        rec_reason,
+    ) -> SimulatedTrade:
+        """Executa uma venda simulada com todos os custos."""
+
+        # Slippage: preço efetivo um pouco pior que o de mercado
+        slippage = market_price * (config.slippage_pct / 100) if config.include_slippage else 0
+        execution_price = market_price - slippage  # Venda → preço menor
+
+        gross_value = quantity * execution_price
+        transaction_cost = gross_value * (config.transaction_cost_pct / 100) if config.include_transaction_costs else 0
+
+        # Tributação BR
+        tax = 0
+        if config.include_taxes:
+            tax = self._calculate_tax(
+                ticker=ticker,
+                sell_value=gross_value,
+                avg_price=portfolio_state.positions[ticker].avg_price,
+                quantity=quantity,
+                date=date,
+                portfolio_state=portfolio_state,
+            )
+
+        net_value = gross_value - transaction_cost - tax
+
+        # Atualiza estado da carteira
+        portfolio_state.positions[ticker].quantity -= quantity
+        portfolio_state.cash_balance += net_value
+        portfolio_state.realized_pnl += (execution_price - portfolio_state.positions[ticker].avg_price) * quantity
+
+        return SimulatedTrade(
+            trade_id=f"BT-{date.isoformat()}-{ticker}",
+            date=date,
+            ticker=ticker,
+            action=TradeAction.SELL,
+            quantity=quantity,
+            price=execution_price,
+            total_value=gross_value,
+            transaction_cost=round(transaction_cost, 2),
+            slippage_cost=round(slippage * quantity, 2),
+            tax_amount=round(tax, 2),
+            net_value=round(net_value, 2),
+            recommendation_score=rec_score,
+            recommendation_confidence=rec_confidence,
+            reason=rec_reason,
+        )
+
+    def _calculate_tax(self, ticker, sell_value, avg_price, quantity, date, portfolio_state) -> float:
+        """
+        Regras tributárias brasileiras simplificadas:
+
+        AÇÕES (day trade):    20% sobre lucro
+        AÇÕES (swing trade):  15% sobre lucro
+            - ISENÇÃO: vendas totais no mês <= R$ 20.000
+        FIIs:                 20% sobre lucro (sem isenção)
+        CRIPTO:               15% sobre lucro
+            - ISENÇÃO: vendas totais no mês <= R$ 35.000
+        ETFs:                 15% sobre lucro
+        RENDA FIXA:           Tabela regressiva IR (22.5% a 15%)
+
+        Nota: Esta é uma simulação simplificada.
+        Não substitui orientação de contador.
+        """
+        profit = (sell_value) - (avg_price * quantity)
+        if profit <= 0:
+            return 0  # Sem lucro, sem imposto
+
+        asset_type = self._get_asset_type(ticker)
+
+        if asset_type in ("ACAO_BR", "ACAO_US"):
+            # Verificar isenção de R$ 20k/mês
+            monthly_sales = portfolio_state.get_monthly_sales(date)
+            if monthly_sales + sell_value <= 20000:
+                return 0
+            return profit * 0.15  # 15% swing trade
+
+        elif asset_type == "FII":
+            return profit * 0.20  # Sem isenção
+
+        elif asset_type == "CRIPTO":
+            monthly_sales = portfolio_state.get_monthly_sales(date)
+            if monthly_sales + sell_value <= 35000:
+                return 0
+            return profit * 0.15
+
+        elif asset_type == "ETF":
+            return profit * 0.15
+
+        return profit * 0.15  # Default
+```
+
+---
+
+## 5. Metrics Calculator (metrics_calculator.py)
+
+```python
+import numpy as np
+from typing import Optional
+
+
+class MetricsCalculator:
+    """Calcula todas as métricas de performance do backtest."""
+
+    RISK_FREE_ANNUAL = 0.1075  # Selic atual como proxy (atualizar via API)
+    TRADING_DAYS_YEAR = 252
+
+    def calculate(
+        self,
+        snapshots: list["PortfolioSnapshot"],
+        trades: list["SimulatedTrade"],
+        recommendation_log: list[dict],
+        equity_curve: list[dict],
+        benchmark_data: dict,
+        config: "BacktestConfig",
+    ) -> BacktestMetrics:
+
+        values = [s.total_value for s in snapshots]
+        dates = [s.date for s in snapshots]
+        returns = self._calculate_returns(values)
+        n_periods = len(values)
+        n_years = (dates[-1] - dates[0]).days / 365.25 if n_periods > 1 else 1
+
+        # ── Retorno ──
+        total_return_pct = ((values[-1] - values[0]) / values[0]) * 100
+        annualized_return_pct = ((values[-1] / values[0]) ** (1 / n_years) - 1) * 100
+        total_return_brl = values[-1] - values[0]
+
+        # ── Risco ──
+        max_dd_pct, max_dd_duration = self._max_drawdown(values, dates)
+        volatility = np.std(returns) * np.sqrt(self.TRADING_DAYS_YEAR) * 100
+        downside_dev = self._downside_deviation(returns) * np.sqrt(self.TRADING_DAYS_YEAR) * 100
+
+        # ── Risco-Retorno ──
+        risk_free_period = self.RISK_FREE_ANNUAL / self.TRADING_DAYS_YEAR
+        excess_returns = [r - risk_free_period for r in returns]
+        sharpe = (np.mean(excess_returns) / np.std(returns) * np.sqrt(self.TRADING_DAYS_YEAR)) if np.std(returns) > 0 else 0
+        sortino = (np.mean(excess_returns) / self._downside_deviation(returns) * np.sqrt(self.TRADING_DAYS_YEAR)) if self._downside_deviation(returns) > 0 else 0
+        calmar = annualized_return_pct / abs(max_dd_pct) if max_dd_pct != 0 else 0
+
+        # ── Qualidade das Recomendações ──
+        rec_metrics = self._evaluate_recommendations(recommendation_log, snapshots, equity_curve)
+
+        # ── Trades ──
+        trade_metrics = self._evaluate_trades(trades)
+
+        # ── Benchmarks ──
+        benchmark_comparisons = {}
+        for bm_ticker, bm_data in benchmark_data.items():
+            comparison = self._compare_benchmark(
+                equity_curve, bm_ticker, bm_data, config, returns
+            )
+            benchmark_comparisons[bm_ticker] = comparison
+
+        return BacktestMetrics(
+            total_return_pct=round(total_return_pct, 2),
+            annualized_return_pct=round(annualized_return_pct, 2),
+            total_return_brl=round(total_return_brl, 2),
+            max_drawdown_pct=round(max_dd_pct, 2),
+            max_drawdown_duration_days=max_dd_duration,
+            volatility_annualized=round(volatility, 2),
+            downside_deviation=round(downside_dev, 2),
+            sharpe_ratio=round(sharpe, 3),
+            sortino_ratio=round(sortino, 3),
+            calmar_ratio=round(calmar, 3),
+            **rec_metrics,
+            **trade_metrics,
+            benchmark_comparisons=benchmark_comparisons,
+        )
+
+    def _calculate_returns(self, values: list[float]) -> list[float]:
+        """Retornos percentuais período a período."""
+        return [(values[i] - values[i-1]) / values[i-1] for i in range(1, len(values))]
+
+    def _max_drawdown(self, values, dates) -> tuple[float, int]:
+        """Calcula máximo drawdown e sua duração em dias."""
+        peak = values[0]
+        max_dd = 0
+        max_dd_duration = 0
+        current_dd_start = None
+
+        for i, val in enumerate(values):
+            if val > peak:
+                peak = val
+                current_dd_start = None
+            dd = ((val - peak) / peak) * 100
+            if dd < max_dd:
+                max_dd = dd
+                if current_dd_start is None:
+                    current_dd_start = dates[i]
+                max_dd_duration = (dates[i] - current_dd_start).days
+
+        return max_dd, max_dd_duration
+
+    def _downside_deviation(self, returns: list[float]) -> float:
+        """Desvio padrão apenas dos retornos negativos."""
+        negative = [r for r in returns if r < 0]
+        return np.std(negative) if negative else 0
+
+    def _evaluate_recommendations(self, rec_log, snapshots, equity_curve) -> dict:
+        """
+        Avalia se cada recomendação foi "correta":
+
+        RETIRAR foi correto se:
+            → O preço caiu nos 30 dias seguintes (evitou perda)
+
+        MANTER foi correto se:
+            → O preço subiu ou manteve nos 30 dias seguintes
+
+        REBALANCEAR foi correto se:
+            → Volatilidade caiu nos 30 dias seguintes OU
+            → A recomendação seguinte foi mais definida (MANTER ou RETIRAR)
+        """
+        total = len(rec_log)
+        correct = 0
+        manter_total = 0
+        manter_correct = 0
+        retirar_total = 0
+        retirar_correct = 0
+        rebalancear_total = 0
+        gains = []
+        losses = []
+
+        for rec in rec_log:
+            action = rec["action"]
+            rec_date = date.fromisoformat(rec["date"])
+            ticker = rec["ticker"]
+
+            # Busca preço 30 dias depois
+            future_date = rec_date + timedelta(days=30)
+            price_at_rec = self._find_price_at(equity_curve, rec_date, ticker)
+            price_after = self._find_price_at(equity_curve, future_date, ticker)
+
+            if price_at_rec is None or price_after is None:
+                continue
+
+            pct_change = ((price_after - price_at_rec) / price_at_rec) * 100
+
+            if action == "MANTER":
+                manter_total += 1
+                if pct_change >= -2:  # Tolerância de -2%
+                    manter_correct += 1
+                    correct += 1
+                    gains.append(pct_change)
+                else:
+                    losses.append(pct_change)
+
+            elif action == "RETIRAR":
+                retirar_total += 1
+                if pct_change <= 2:  # Tolerância de +2%
+                    retirar_correct += 1
+                    correct += 1
+                    gains.append(abs(pct_change))  # "Ganho" é a perda evitada
+                else:
+                    losses.append(-pct_change)  # "Perda" é o ganho perdido
+
+            elif action == "REBALANCEAR":
+                rebalancear_total += 1
+
+        avg_gain = np.mean(gains) if gains else 0
+        avg_loss = np.mean(losses) if losses else 0
+        profit_factor = sum(gains) / abs(sum(losses)) if losses and sum(losses) != 0 else float('inf')
+
+        return {
+            "total_recommendations": total,
+            "correct_recommendations": correct,
+            "accuracy_pct": round((correct / total) * 100, 1) if total > 0 else 0,
+            "avg_gain_on_correct": round(avg_gain, 2),
+            "avg_loss_on_incorrect": round(avg_loss, 2),
+            "profit_factor": round(profit_factor, 2),
+            "total_manter": manter_total,
+            "correct_manter": manter_correct,
+            "accuracy_manter_pct": round((manter_correct / manter_total) * 100, 1) if manter_total > 0 else 0,
+            "total_retirar": retirar_total,
+            "correct_retirar": retirar_correct,
+            "accuracy_retirar_pct": round((retirar_correct / retirar_total) * 100, 1) if retirar_total > 0 else 0,
+            "total_rebalancear": rebalancear_total,
+        }
+
+    def _evaluate_trades(self, trades: list["SimulatedTrade"]) -> dict:
+        """Métricas de execução dos trades."""
+        if not trades:
+            return {
+                "total_trades": 0, "winning_trades": 0, "losing_trades": 0,
+                "win_rate_pct": 0, "avg_holding_period_days": 0,
+                "best_trade_pct": 0, "worst_trade_pct": 0,
+                "total_transaction_costs": 0, "total_taxes_paid": 0,
+            }
+
+        total_costs = sum(t.transaction_cost for t in trades)
+        total_taxes = sum(t.tax_amount for t in trades)
+
+        # P&L por trade (simplificado: net_value - total_value investido)
+        trade_returns = []
+        for t in trades:
+            if t.action == TradeAction.SELL:
+                ret_pct = ((t.price - t.recommendation_score) / t.recommendation_score) * 100
+                # Nota: simplificado — em produção, rastrear preço de entrada real
+                trade_returns.append(ret_pct)
+
+        winning = [r for r in trade_returns if r > 0]
+        losing = [r for r in trade_returns if r <= 0]
+
+        return {
+            "total_trades": len(trades),
+            "winning_trades": len(winning),
+            "losing_trades": len(losing),
+            "win_rate_pct": round((len(winning) / len(trades)) * 100, 1) if trades else 0,
+            "avg_holding_period_days": 0,  # Calcular com base nas datas de compra/venda
+            "best_trade_pct": round(max(trade_returns), 2) if trade_returns else 0,
+            "worst_trade_pct": round(min(trade_returns), 2) if trade_returns else 0,
+            "total_transaction_costs": round(total_costs, 2),
+            "total_taxes_paid": round(total_taxes, 2),
+        }
+
+    def _compare_benchmark(self, equity_curve, bm_ticker, bm_data, config, strategy_returns) -> BenchmarkComparison:
+        """Compara estratégia vs benchmark."""
+        # Extrair retornos do benchmark
+        bm_key = f"benchmark_{bm_ticker}"
+        bm_values = [p.get(bm_key, 0) for p in equity_curve if bm_key in p]
+        strategy_values = [p["value"] for p in equity_curve]
+
+        if len(bm_values) < 2:
+            return BenchmarkComparison(
+                benchmark_name=bm_ticker, benchmark_ticker=bm_ticker,
+                benchmark_return_pct=0, alpha_pct=0, beta=0, correlation=0,
+                information_ratio=0, tracking_error=0,
+                periods_outperformed=0, periods_underperformed=0,
+                outperformance_rate_pct=0,
+            )
+
+        bm_returns = [(bm_values[i] - bm_values[i-1]) / bm_values[i-1] for i in range(1, len(bm_values))]
+        bm_total_return = ((bm_values[-1] - bm_values[0]) / bm_values[0]) * 100
+        strategy_total = ((strategy_values[-1] - strategy_values[0]) / strategy_values[0]) * 100
+
+        alpha = strategy_total - bm_total_return
+
+        # Beta e correlação
+        if len(strategy_returns) == len(bm_returns) and len(bm_returns) > 1:
+            correlation = float(np.corrcoef(strategy_returns, bm_returns)[0, 1])
+            beta = float(np.cov(strategy_returns, bm_returns)[0, 1] / np.var(bm_returns)) if np.var(bm_returns) > 0 else 0
+        else:
+            correlation = 0
+            beta = 0
+
+        # Tracking error e Information Ratio
+        if len(strategy_returns) == len(bm_returns):
+            excess = [s - b for s, b in zip(strategy_returns, bm_returns)]
+            tracking_error = float(np.std(excess) * np.sqrt(self.TRADING_DAYS_YEAR) * 100)
+            information_ratio = float(np.mean(excess) / np.std(excess) * np.sqrt(self.TRADING_DAYS_YEAR)) if np.std(excess) > 0 else 0
+        else:
+            tracking_error = 0
+            information_ratio = 0
+
+        # Períodos de outperformance
+        outperformed = sum(1 for s, b in zip(strategy_returns, bm_returns) if s > b)
+        underperformed = len(bm_returns) - outperformed
+
+        return BenchmarkComparison(
+            benchmark_name=self._benchmark_display_name(bm_ticker),
+            benchmark_ticker=bm_ticker,
+            benchmark_return_pct=round(bm_total_return, 2),
+            alpha_pct=round(alpha, 2),
+            beta=round(beta, 3),
+            correlation=round(correlation, 3),
+            information_ratio=round(information_ratio, 3),
+            tracking_error=round(tracking_error, 2),
+            periods_outperformed=outperformed,
+            periods_underperformed=underperformed,
+            outperformance_rate_pct=round((outperformed / len(bm_returns)) * 100, 1) if bm_returns else 0,
+        )
+
+    def _benchmark_display_name(self, ticker: str) -> str:
+        names = {
+            "^BVSP": "Ibovespa",
+            "^GSPC": "S&P 500",
+            "CDI": "CDI Acumulado",
+            "IFIX": "IFIX",
+        }
+        return names.get(ticker, ticker)
+```
+
+---
+
+## 6. Modelos de Banco para Persistência
+
+```python
+# models/backtest_run.py
+
+class BacktestRun(Base):
+    __tablename__ = "backtest_runs"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    user_id = Column(UUID, ForeignKey("users.id"), nullable=False)
+    portfolio_id = Column(UUID, ForeignKey("portfolios.id"), nullable=False)
+    status = Column(Enum(BacktestStatus), default=BacktestStatus.PENDING)
+    config = Column(JSON, nullable=False)  # BacktestConfig serializado
+
+    # Métricas resumidas (para listagem rápida sem carregar o resultado inteiro)
+    total_return_pct = Column(Numeric(8, 2), nullable=True)
+    annualized_return_pct = Column(Numeric(8, 2), nullable=True)
+    sharpe_ratio = Column(Numeric(6, 3), nullable=True)
+    max_drawdown_pct = Column(Numeric(8, 2), nullable=True)
+    recommendation_accuracy_pct = Column(Numeric(5, 1), nullable=True)
+    total_trades = Column(Integer, nullable=True)
+
+    # Resultado completo (JSON grande — carregar sob demanda)
+    full_result = Column(JSON, nullable=True)
+
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    duration_seconds = Column(Numeric(8, 2), nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=func.now())
+
+
+# models/backtest_trade.py
+
+class BacktestTrade(Base):
+    __tablename__ = "backtest_trades"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    backtest_run_id = Column(UUID, ForeignKey("backtest_runs.id"), nullable=False)
+    date = Column(Date, nullable=False)
+    ticker = Column(String, nullable=False)
+    action = Column(Enum(TradeAction), nullable=False)
+    quantity = Column(Numeric(14, 6), nullable=False)
+    price = Column(Numeric(14, 4), nullable=False)
+    total_value = Column(Numeric(14, 2), nullable=False)
+    transaction_cost = Column(Numeric(10, 2), default=0)
+    slippage_cost = Column(Numeric(10, 2), default=0)
+    tax_amount = Column(Numeric(10, 2), default=0)
+    net_value = Column(Numeric(14, 2), nullable=False)
+    recommendation_score = Column(Numeric(5, 2))
+    recommendation_confidence = Column(Numeric(5, 2))
+    reason = Column(Text)
+```
+
+---
+
+## 7. Endpoints da API
+
+```python
+# routers/backtesting.py
+
+@router.post("/portfolios/{portfolio_id}/backtest")
+async def start_backtest(
+    portfolio_id: UUID,
+    config: BacktestConfigSchema,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Inicia um backtest assíncrono.
+    Retorna o ID da run para polling de status.
+    Backtests longos (> 2 anos, frequência diária) rodam via Celery.
+    """
+    # Validações
+    # - start_date não pode ser futura
+    # - end_date não pode ser antes de start_date
+    # - Período máximo: 10 anos
+    # - Máximo 3 backtests simultâneos por usuário
+
+    run = BacktestRun(
+        user_id=current_user.id,
+        portfolio_id=portfolio_id,
+        config=config.dict(),
+        status=BacktestStatus.PENDING,
+    )
+    db.add(run)
+    await db.commit()
+
+    # Dispara task assíncrona
+    run_backtest_task.delay(str(run.id))
+
+    return {"run_id": run.id, "status": "PENDING", "message": "Backtest iniciado."}
+
+
+@router.get("/backtest/{run_id}")
+async def get_backtest_status(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna status e progresso de um backtest."""
+    run = await db.get(BacktestRun, run_id)
+    if run.status == BacktestStatus.COMPLETED:
+        return {
+            "status": "COMPLETED",
+            "metrics_summary": {
+                "total_return_pct": run.total_return_pct,
+                "annualized_return_pct": run.annualized_return_pct,
+                "sharpe_ratio": run.sharpe_ratio,
+                "max_drawdown_pct": run.max_drawdown_pct,
+                "accuracy_pct": run.recommendation_accuracy_pct,
+                "total_trades": run.total_trades,
+            },
+            "duration_seconds": run.duration_seconds,
+        }
+    return {"status": run.status, "message": "Backtest em andamento..."}
+
+
+@router.get("/backtest/{run_id}/full")
+async def get_backtest_full_result(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Retorna resultado completo do backtest:
+    métricas, trades, equity curve, drawdown, recommendation log.
+    Resposta grande — usar com paginação no frontend.
+    """
+    run = await db.get(BacktestRun, run_id)
+    return run.full_result
+
+
+@router.get("/backtest/{run_id}/equity-curve")
+async def get_equity_curve(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna apenas a equity curve (para o gráfico principal)."""
+    run = await db.get(BacktestRun, run_id)
+    return run.full_result.get("equity_curve", [])
+
+
+@router.get("/backtest/{run_id}/trades")
+async def get_backtest_trades(
+    run_id: UUID,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna trades paginados do backtest."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/backtest/history")
+async def list_backtest_runs(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Lista todas as runs de backtest de uma carteira."""
+    pass
+
+
+@router.delete("/backtest/{run_id}")
+async def delete_backtest(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Deleta um backtest e seus trades."""
+    pass
+```
+
+---
+
+## 8. Celery Task
+
+```python
+# tasks/backtest_tasks.py
+
+@celery_app.task(bind=True, max_retries=1, time_limit=600)
+def run_backtest_task(self, run_id: str):
+    """
+    Task assíncrona de backtest.
+    Time limit: 10 minutos.
+    Em caso de falha, marca a run como FAILED com mensagem de erro.
+    """
+    try:
+        run = db.query(BacktestRun).get(run_id)
+        run.status = BacktestStatus.RUNNING
+        run.started_at = datetime.now()
+        db.commit()
+
+        config = BacktestConfig(**run.config)
+        engine = RecommendationEngine()
+        loader = HistoricalDataLoader()
+        trade_sim = TradeSimulator()
+        runner = SimulationRunner(engine, loader, trade_sim)
+
+        result = asyncio.run(runner.run(config))
+
+        # Persiste resultado
+        run.status = BacktestStatus.COMPLETED
+        run.completed_at = datetime.now()
+        run.duration_seconds = result.duration_seconds
+        run.total_return_pct = result.metrics.total_return_pct
+        run.annualized_return_pct = result.metrics.annualized_return_pct
+        run.sharpe_ratio = result.metrics.sharpe_ratio
+        run.max_drawdown_pct = result.metrics.max_drawdown_pct
+        run.recommendation_accuracy_pct = result.metrics.accuracy_pct
+        run.total_trades = result.metrics.total_trades
+        run.full_result = result.to_dict()  # Serializa tudo
+        db.commit()
+
+        # Salva trades individuais
+        for trade in result.trades:
+            bt_trade = BacktestTrade(
+                backtest_run_id=run.id,
+                **trade.__dict__
+            )
+            db.add(bt_trade)
+        db.commit()
+
+    except Exception as e:
+        run.status = BacktestStatus.FAILED
+        run.error_message = str(e)
+        run.completed_at = datetime.now()
+        db.commit()
+        raise
+```
+
+---
+
+## 9. Prompt de UI para a Página de Backtest
+
+Adicionar ao prompt de design do frontend:
+
+### Página 6: Backtest
+
+**Header:**
+- Título "Backtest" em Fraunces 32px
+- Subtítulo cinza: "Teste suas recomendações contra dados históricos"
+
+**Card de Configuração (topo):**
+- Form horizontal em 1 linha:
+  - Select: Carteira
+  - Date picker: Período (início → fim)
+  - Select: Frequência (Diário, Semanal, Quinzenal, Mensal)
+  - Input: Capital inicial (R$)
+  - Toggle: Incluir custos (corretagem + slippage + impostos)
+  - Botão accent: "Rodar Backtest"
+- Loading state: barra de progresso fina com estimativa de tempo
+
+**Seção de Resultados (aparece após conclusão):**
+
+**Row de Métricas Hero (largura total, 6 cards inline):**
+- Retorno Total | Retorno Anualizado | Sharpe Ratio | Max Drawdown | Acurácia das Recomendações | Profit Factor
+- Cada card: label 11px cinza + valor grande JetBrains Mono + cor condicional (verde se bom, coral se ruim)
+
+**Gráfico Equity Curve (largura total):**
+- Line chart com 2+ linhas: "Minha Estratégia" (accent verde-lima) vs "Ibovespa" (cinza) vs "CDI" (cinza pontilhado)
+- Área preenchida sob a curva da estratégia com gradiente transparente
+- Toggle para mostrar/esconder cada benchmark
+- Hover crosshair com tooltip mostrando valor e % vs benchmark
+
+**Gráfico Drawdown (largura total, abaixo do equity):**
+- Area chart invertido (valores negativos para baixo)
+- Cor coral com opacidade 30%
+- Pior drawdown destacado com annotation
+
+**Card "Performance das Recomendações" (60%):**
+- 3 mini-cards horizontais:
+  - MANTER: X recomendações, Y% acertadas
+  - RETIRAR: X recomendações, Y% acertadas
+  - REBALANCEAR: X recomendações
+- Bar chart horizontal: acurácia por tipo de recomendação
+
+**Card "vs Benchmarks" (40%):**
+- Tabela compacta:
+  - Benchmark | Retorno | Alpha | Beta | Correlação
+  - Highlight verde se alpha > 0, coral se < 0
+
+**Tabela de Trades (largura total):**
+- Lista dos trades executados na simulação
+- Colunas: Data | Ticker | Ação | Qtd | Preço | Custo | Imposto | Líquido | Score | Motivo
+- Ordenável e filtrável
+- Paginação (20 por página)
+
+**Card "Custos Totais":**
+- Breakdown: Corretagem + Slippage + Impostos = Total
+- % do capital que foi gasto em custos
+
+**Histórico de Runs (bottom):**
+- Lista compacta dos backtests anteriores
+- Cada item: data da run, período testado, retorno, sharpe, acurácia
+- Click para recarregar o resultado
+
+---
+
+## Resumo das Mudanças vs. Sistema Anterior
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Validação de recomendações | Nenhuma | Backtest completo com métricas |
+| Simulação de trades | Não existia | Com custos, slippage e impostos BR |
+| Comparação com benchmark | Não existia | Ibovespa, S&P 500, CDI |
+| Métricas de risco | Básicas (só Sharpe) | Sharpe, Sortino, Calmar, VaR, Max DD |
+| Acurácia | Não medida | Medida por tipo de recomendação |
+| Histórico | Tabela simples | Equity curve completa + drawdown |
+| Execução | Não aplicável | Assíncrona via Celery (até 10min) |
+| Tributação | Não existia | Regras BR simplificadas (15%, 20%, isenções) |
+| UI | Não existia | Página dedicada com gráficos interativos |

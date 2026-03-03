@@ -6,6 +6,8 @@ import {
   assets,
   transactions,
   alerts,
+  backtestRuns,
+  backtestTrades,
   type User,
   type InsertUser,
   type Portfolio,
@@ -16,6 +18,8 @@ import {
   type InsertTransaction,
   type Alert,
   type InsertAlert,
+  type BacktestRun,
+  type BacktestTrade,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -50,6 +54,14 @@ export interface IStorage {
   getAlertsByUser(userId: string): Promise<Alert[]>;
   updateAlert(id: string, data: Partial<Alert>): Promise<Alert | undefined>;
   deleteAlert(id: string): Promise<void>;
+
+  createBacktestRun(userId: string, data: { portfolioId: string; config: any; status?: string }): Promise<BacktestRun>;
+  getBacktestRun(id: string): Promise<BacktestRun | undefined>;
+  getBacktestRunsByPortfolio(portfolioId: string): Promise<BacktestRun[]>;
+  updateBacktestRun(id: string, data: Partial<BacktestRun>): Promise<BacktestRun | undefined>;
+  deleteBacktestRun(id: string): Promise<void>;
+  createBacktestTrade(data: any): Promise<BacktestTrade>;
+  getBacktestTradesByRun(runId: string, page?: number, perPage?: number): Promise<{ trades: BacktestTrade[]; total: number }>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -219,6 +231,56 @@ export class DatabaseStorage implements IStorage {
 
   async deleteAlert(id: string): Promise<void> {
     await db.delete(alerts).where(eq(alerts.id, id));
+  }
+
+  async createBacktestRun(userId: string, data: { portfolioId: string; config: any; status?: string }): Promise<BacktestRun> {
+    const [run] = await db
+      .insert(backtestRuns)
+      .values({ userId, portfolioId: data.portfolioId, config: data.config, status: (data.status as any) || "PENDING" })
+      .returning();
+    return run;
+  }
+
+  async getBacktestRun(id: string): Promise<BacktestRun | undefined> {
+    const [run] = await db.select().from(backtestRuns).where(eq(backtestRuns.id, id));
+    return run;
+  }
+
+  async getBacktestRunsByPortfolio(portfolioId: string): Promise<BacktestRun[]> {
+    return db
+      .select()
+      .from(backtestRuns)
+      .where(eq(backtestRuns.portfolioId, portfolioId))
+      .orderBy(desc(backtestRuns.createdAt));
+  }
+
+  async updateBacktestRun(id: string, data: Partial<BacktestRun>): Promise<BacktestRun | undefined> {
+    const [run] = await db
+      .update(backtestRuns)
+      .set(data)
+      .where(eq(backtestRuns.id, id))
+      .returning();
+    return run;
+  }
+
+  async deleteBacktestRun(id: string): Promise<void> {
+    await db.delete(backtestRuns).where(eq(backtestRuns.id, id));
+  }
+
+  async createBacktestTrade(data: any): Promise<BacktestTrade> {
+    const [trade] = await db.insert(backtestTrades).values(data).returning();
+    return trade;
+  }
+
+  async getBacktestTradesByRun(runId: string, page = 1, perPage = 20): Promise<{ trades: BacktestTrade[]; total: number }> {
+    const allTrades = await db
+      .select()
+      .from(backtestTrades)
+      .where(eq(backtestTrades.backtestRunId, runId))
+      .orderBy(asc(backtestTrades.date));
+    const total = allTrades.length;
+    const start = (page - 1) * perPage;
+    return { trades: allTrades.slice(start, start + perPage), total };
   }
 }
 

@@ -7,6 +7,7 @@ import {
   timestamp,
   boolean,
   jsonb,
+  integer,
   pgEnum,
 } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
@@ -268,3 +269,86 @@ export type DashboardData = {
   topPerformers: Asset[];
   worstPerformers: Asset[];
 };
+
+export const backtestStatusEnum = pgEnum("backtest_status", [
+  "PENDING",
+  "RUNNING",
+  "COMPLETED",
+  "FAILED",
+]);
+
+export const backtestRuns = pgTable("backtest_runs", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  userId: varchar("user_id", { length: 36 })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  portfolioId: varchar("portfolio_id", { length: 36 })
+    .notNull()
+    .references(() => portfolios.id, { onDelete: "cascade" }),
+  status: backtestStatusEnum("status").notNull().default("PENDING"),
+  config: jsonb("config").notNull(),
+  totalReturnPct: decimal("total_return_pct", { precision: 10, scale: 2 }),
+  annualizedReturnPct: decimal("annualized_return_pct", { precision: 10, scale: 2 }),
+  sharpeRatio: decimal("sharpe_ratio", { precision: 8, scale: 3 }),
+  maxDrawdownPct: decimal("max_drawdown_pct", { precision: 10, scale: 2 }),
+  accuracyPct: decimal("accuracy_pct", { precision: 5, scale: 1 }),
+  totalTrades: integer("total_trades"),
+  fullResult: jsonb("full_result"),
+  startedAt: timestamp("started_at"),
+  completedAt: timestamp("completed_at"),
+  durationSeconds: decimal("duration_seconds", { precision: 10, scale: 2 }),
+  errorMessage: text("error_message"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const backtestTrades = pgTable("backtest_trades", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  backtestRunId: varchar("backtest_run_id", { length: 36 })
+    .notNull()
+    .references(() => backtestRuns.id, { onDelete: "cascade" }),
+  date: text("date").notNull(),
+  ticker: text("ticker").notNull(),
+  action: text("action").notNull(),
+  quantity: decimal("quantity", { precision: 18, scale: 8 }).notNull(),
+  price: decimal("price", { precision: 18, scale: 4 }).notNull(),
+  totalValue: decimal("total_value", { precision: 18, scale: 2 }).notNull(),
+  costBasis: decimal("cost_basis", { precision: 18, scale: 2 }).default("0"),
+  transactionCost: decimal("transaction_cost", { precision: 12, scale: 2 }).default("0"),
+  slippageCost: decimal("slippage_cost", { precision: 12, scale: 2 }).default("0"),
+  taxAmount: decimal("tax_amount", { precision: 12, scale: 2 }).default("0"),
+  netValue: decimal("net_value", { precision: 18, scale: 2 }).notNull(),
+  pnl: decimal("pnl", { precision: 18, scale: 2 }).default("0"),
+  recommendationScore: decimal("recommendation_score", { precision: 5, scale: 2 }),
+  recommendationConfidence: decimal("recommendation_confidence", { precision: 5, scale: 2 }),
+  reason: text("reason"),
+});
+
+export const insertBacktestRunSchema = createInsertSchema(backtestRuns).omit({
+  id: true,
+  userId: true,
+  totalReturnPct: true,
+  annualizedReturnPct: true,
+  sharpeRatio: true,
+  maxDrawdownPct: true,
+  accuracyPct: true,
+  totalTrades: true,
+  fullResult: true,
+  startedAt: true,
+  completedAt: true,
+  durationSeconds: true,
+  errorMessage: true,
+  createdAt: true,
+});
+
+export const insertBacktestTradeSchema = createInsertSchema(backtestTrades).omit({
+  id: true,
+});
+
+export type BacktestRun = typeof backtestRuns.$inferSelect;
+export type InsertBacktestRun = z.infer<typeof insertBacktestRunSchema>;
+export type BacktestTrade = typeof backtestTrades.$inferSelect;
+export type InsertBacktestTrade = z.infer<typeof insertBacktestTradeSchema>;

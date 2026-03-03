@@ -1,0 +1,1374 @@
+# Prompt Replit Agent — Melhoria #3: Correlação Entre Ativos e Análise de Concentração
+
+> Este prompt ADICIONA um módulo novo ao sistema existente.
+> Depende das Melhorias #1 e #2 já implementadas.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+O sistema atual analisa cada ativo isoladamente. Isso gera um problema grave: se o usuário tem PETR4, VALE3 e PRIO3 na carteira, o motor pode recomendar MANTER nos três sem perceber que a carteira inteira está exposta a commodities e câmbio. Se o petróleo cai, tudo cai junto.
+
+Este módulo adiciona uma camada de **inteligência de portfólio** que analisa os ativos em conjunto — não apenas individualmente — e ajusta as recomendações considerando diversificação, concentração setorial, correlação entre ativos e exposição a fatores de risco comuns.
+
+---
+
+## Arquitetura do Módulo
+
+### Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── portfolio_intelligence/
+│   │   ├── __init__.py
+│   │   ├── orchestrator.py              # Orquestrador da análise de portfólio
+│   │   ├── correlation_analyzer.py      # Matriz de correlação e clusters
+│   │   ├── concentration_analyzer.py    # Concentração setorial, geográfica, por classe
+│   │   ├── factor_exposure.py           # Exposição a fatores de risco comuns
+│   │   ├── diversification_scorer.py    # Score de diversificação da carteira
+│   │   ├── recommendation_adjuster.py   # Ajusta recomendações individuais com contexto de portfólio
+│   │   ├── rebalance_suggester.py       # Sugere rebalanceamento ideal
+│   │   └── models.py                    # Dataclasses do módulo
+├── models/
+│   ├── portfolio_analysis.py            # Modelo de banco para análises salvas
+├── routers/
+│   ├── portfolio_intelligence.py        # Endpoints da API
+```
+
+---
+
+## 1. Modelos de Dados (models.py)
+
+```python
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Optional
+
+
+class Sector(str, Enum):
+    PETROLEO_GAS = "Petróleo e Gás"
+    MINERACAO = "Mineração"
+    FINANCEIRO = "Financeiro"
+    VAREJO = "Varejo"
+    TECNOLOGIA = "Tecnologia"
+    SAUDE = "Saúde"
+    ENERGIA_ELETRICA = "Energia Elétrica"
+    SANEAMENTO = "Saneamento"
+    TELECOMUNICACOES = "Telecomunicações"
+    IMOBILIARIO = "Imobiliário"
+    INDUSTRIAL = "Industrial"
+    CONSUMO = "Consumo"
+    AGRONEGOCIO = "Agronegócio"
+    CRIPTO = "Criptoativos"
+    RENDA_FIXA = "Renda Fixa"
+    OUTRO = "Outro"
+
+
+class Geography(str, Enum):
+    BRASIL = "Brasil"
+    EUA = "Estados Unidos"
+    EUROPA = "Europa"
+    ASIA = "Ásia"
+    GLOBAL = "Global"
+
+
+class RiskFactor(str, Enum):
+    PETROLEO = "Preço do Petróleo"
+    MINERIO_FERRO = "Preço do Minério de Ferro"
+    DOLAR = "Câmbio USD/BRL"
+    SELIC = "Taxa Selic"
+    JUROS_US = "Fed Funds Rate"
+    INFLACAO_BR = "Inflação Brasil (IPCA)"
+    INFLACAO_US = "Inflação EUA (CPI)"
+    CRESCIMENTO_PIB = "Crescimento PIB"
+    RISCO_PAIS = "Risco-País (CDS/EMBI)"
+    CRIPTO_SENTIMENTO = "Sentimento Cripto"
+    MERCADO_IMOBILIARIO = "Mercado Imobiliário"
+
+
+@dataclass
+class AssetMetadata:
+    """Metadados de classificação de um ativo."""
+    ticker: str
+    name: str
+    sector: Sector
+    sub_sector: str
+    geography: Geography
+    asset_class: str  # ACAO_BR, FII, CRIPTO, etc.
+    risk_factors: list[RiskFactor]
+    # Fatores de risco que afetam este ativo
+    factor_sensitivity: dict[str, float]
+    # Intensidade da exposição a cada fator (-1.0 a 1.0)
+    # Ex: PETR4 → {"PETROLEO": 0.85, "DOLAR": 0.60, "SELIC": -0.30}
+    market_cap_category: str  # "large", "mid", "small"
+    liquidity_score: float  # 0-100
+
+
+@dataclass
+class CorrelationMatrix:
+    """Matriz de correlação entre ativos."""
+    tickers: list[str]
+    matrix: list[list[float]]
+    # matrix[i][j] = correlação entre tickers[i] e tickers[j]
+    period_days: int
+    calculated_at: str
+
+    def get_correlation(self, ticker_a: str, ticker_b: str) -> float:
+        i = self.tickers.index(ticker_a)
+        j = self.tickers.index(ticker_b)
+        return self.matrix[i][j]
+
+    def get_highly_correlated_pairs(self, threshold: float = 0.70) -> list[tuple[str, str, float]]:
+        """Retorna pares com correlação acima do threshold."""
+        pairs = []
+        for i in range(len(self.tickers)):
+            for j in range(i + 1, len(self.tickers)):
+                corr = self.matrix[i][j]
+                if abs(corr) >= threshold:
+                    pairs.append((self.tickers[i], self.tickers[j], round(corr, 3)))
+        return sorted(pairs, key=lambda x: abs(x[2]), reverse=True)
+
+
+@dataclass
+class ConcentrationBreakdown:
+    """Breakdown de concentração por uma dimensão."""
+    dimension: str  # "sector", "geography", "asset_class", "risk_factor"
+    allocations: dict[str, float]
+    # Nome da categoria → % do portfólio
+    hhi_index: float
+    # Herfindahl-Hirschman Index (0-10000). Acima de 2500 = muito concentrado
+    top_1_pct: float
+    top_3_pct: float
+    warnings: list[str]
+
+
+@dataclass
+class CorrelationCluster:
+    """Grupo de ativos que se movem juntos."""
+    cluster_id: int
+    tickers: list[str]
+    avg_intra_correlation: float
+    dominant_factor: RiskFactor
+    combined_weight_pct: float
+    # Peso combinado desse cluster na carteira
+    risk_description: str
+    # "35% da carteira está concentrada em ativos correlacionados ao preço do petróleo"
+
+
+@dataclass
+class FactorExposure:
+    """Exposição da carteira a um fator de risco."""
+    factor: RiskFactor
+    exposure_score: float  # -100 a 100 (negativo = exposição inversa)
+    contributing_assets: list[dict]
+    # [{"ticker": "PETR4", "weight_pct": 15, "sensitivity": 0.85}]
+    risk_level: str  # "low", "medium", "high", "critical"
+    hedge_suggestion: Optional[str]
+    # Sugestão de hedge, se exposição for alta
+
+
+@dataclass
+class DiversificationScore:
+    """Score consolidado de diversificação do portfólio."""
+    overall_score: float  # 0-100 (100 = perfeitamente diversificado)
+    sector_score: float
+    geography_score: float
+    asset_class_score: float
+    correlation_score: float
+    factor_score: float
+    grade: str  # "A", "B", "C", "D", "F"
+    summary: str
+    # "Carteira moderadamente diversificada com concentração alta em commodities brasileiras"
+    improvement_suggestions: list[str]
+
+
+@dataclass
+class RecommendationAdjustment:
+    """Ajuste de uma recomendação individual baseado no contexto de portfólio."""
+    ticker: str
+    original_recommendation: str
+    original_score: float
+    adjusted_recommendation: str
+    adjusted_score: float
+    adjustment_delta: float
+    adjustment_reasons: list[str]
+    # Ex: ["Ativo reduz concentração setorial em Financeiro — bônus de diversificação aplicado"]
+
+
+@dataclass
+class PortfolioIntelligenceResult:
+    """Resultado completo da análise de portfólio."""
+    correlation_matrix: CorrelationMatrix
+    clusters: list[CorrelationCluster]
+    concentration: dict[str, ConcentrationBreakdown]
+    # Keyed by dimension: "sector", "geography", "asset_class"
+    factor_exposures: list[FactorExposure]
+    diversification_score: DiversificationScore
+    adjusted_recommendations: list[RecommendationAdjustment]
+    rebalance_suggestions: list[dict]
+    analyzed_at: str
+```
+
+---
+
+## 2. Mapeamento de Ativos (asset_metadata_registry.py)
+
+Banco de dados estático de classificação dos ativos mais comuns. Para ativos desconhecidos, o sistema tenta inferir via yfinance.
+
+```python
+ASSET_REGISTRY: dict[str, AssetMetadata] = {
+    # ── Ações Brasileiras ──
+    "PETR4.SA": AssetMetadata(
+        ticker="PETR4.SA", name="Petrobras PN",
+        sector=Sector.PETROLEO_GAS, sub_sector="Exploração e Produção",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.PETROLEO, RiskFactor.DOLAR, RiskFactor.RISCO_PAIS],
+        factor_sensitivity={"PETROLEO": 0.85, "DOLAR": 0.55, "SELIC": -0.25, "RISCO_PAIS": -0.40},
+        market_cap_category="large", liquidity_score=98,
+    ),
+    "VALE3.SA": AssetMetadata(
+        ticker="VALE3.SA", name="Vale ON",
+        sector=Sector.MINERACAO, sub_sector="Mineração de Ferrosos",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.MINERIO_FERRO, RiskFactor.DOLAR, RiskFactor.CRESCIMENTO_PIB],
+        factor_sensitivity={"MINERIO_FERRO": 0.90, "DOLAR": 0.50, "CRESCIMENTO_PIB": 0.40, "RISCO_PAIS": -0.30},
+        market_cap_category="large", liquidity_score=97,
+    ),
+    "ITUB4.SA": AssetMetadata(
+        ticker="ITUB4.SA", name="Itaú Unibanco PN",
+        sector=Sector.FINANCEIRO, sub_sector="Bancos",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.SELIC, RiskFactor.CRESCIMENTO_PIB, RiskFactor.RISCO_PAIS],
+        factor_sensitivity={"SELIC": 0.45, "CRESCIMENTO_PIB": 0.55, "RISCO_PAIS": -0.50, "INFLACAO_BR": -0.30},
+        market_cap_category="large", liquidity_score=99,
+    ),
+    "BBDC4.SA": AssetMetadata(
+        ticker="BBDC4.SA", name="Bradesco PN",
+        sector=Sector.FINANCEIRO, sub_sector="Bancos",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.SELIC, RiskFactor.CRESCIMENTO_PIB, RiskFactor.RISCO_PAIS],
+        factor_sensitivity={"SELIC": 0.40, "CRESCIMENTO_PIB": 0.50, "RISCO_PAIS": -0.50, "INFLACAO_BR": -0.30},
+        market_cap_category="large", liquidity_score=97,
+    ),
+    "WEGE3.SA": AssetMetadata(
+        ticker="WEGE3.SA", name="WEG ON",
+        sector=Sector.INDUSTRIAL, sub_sector="Motores e Equipamentos",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.DOLAR, RiskFactor.CRESCIMENTO_PIB],
+        factor_sensitivity={"DOLAR": 0.35, "CRESCIMENTO_PIB": 0.60, "SELIC": -0.20},
+        market_cap_category="large", liquidity_score=95,
+    ),
+    "PRIO3.SA": AssetMetadata(
+        ticker="PRIO3.SA", name="PRIO ON",
+        sector=Sector.PETROLEO_GAS, sub_sector="Exploração e Produção",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.PETROLEO, RiskFactor.DOLAR],
+        factor_sensitivity={"PETROLEO": 0.90, "DOLAR": 0.60, "SELIC": -0.15},
+        market_cap_category="mid", liquidity_score=88,
+    ),
+    "RENT3.SA": AssetMetadata(
+        ticker="RENT3.SA", name="Localiza ON",
+        sector=Sector.CONSUMO, sub_sector="Aluguel de Carros",
+        geography=Geography.BRASIL, asset_class="ACAO_BR",
+        risk_factors=[RiskFactor.SELIC, RiskFactor.CRESCIMENTO_PIB],
+        factor_sensitivity={"SELIC": -0.65, "CRESCIMENTO_PIB": 0.55, "INFLACAO_BR": -0.30},
+        market_cap_category="large", liquidity_score=92,
+    ),
+
+    # ── FIIs ──
+    "HGLG11.SA": AssetMetadata(
+        ticker="HGLG11.SA", name="CSHG Logística FII",
+        sector=Sector.IMOBILIARIO, sub_sector="Logística",
+        geography=Geography.BRASIL, asset_class="FII",
+        risk_factors=[RiskFactor.SELIC, RiskFactor.MERCADO_IMOBILIARIO],
+        factor_sensitivity={"SELIC": -0.70, "MERCADO_IMOBILIARIO": 0.65, "INFLACAO_BR": 0.20},
+        market_cap_category="large", liquidity_score=90,
+    ),
+    "MXRF11.SA": AssetMetadata(
+        ticker="MXRF11.SA", name="Maxi Renda FII",
+        sector=Sector.IMOBILIARIO, sub_sector="Recebíveis",
+        geography=Geography.BRASIL, asset_class="FII",
+        risk_factors=[RiskFactor.SELIC, RiskFactor.INFLACAO_BR],
+        factor_sensitivity={"SELIC": 0.50, "INFLACAO_BR": 0.40, "MERCADO_IMOBILIARIO": 0.30},
+        market_cap_category="mid", liquidity_score=92,
+    ),
+    "XPML11.SA": AssetMetadata(
+        ticker="XPML11.SA", name="XP Malls FII",
+        sector=Sector.IMOBILIARIO, sub_sector="Shopping Centers",
+        geography=Geography.BRASIL, asset_class="FII",
+        risk_factors=[RiskFactor.SELIC, RiskFactor.CRESCIMENTO_PIB, RiskFactor.MERCADO_IMOBILIARIO],
+        factor_sensitivity={"SELIC": -0.60, "CRESCIMENTO_PIB": 0.50, "MERCADO_IMOBILIARIO": 0.55},
+        market_cap_category="large", liquidity_score=88,
+    ),
+
+    # ── Ações Americanas ──
+    "AAPL": AssetMetadata(
+        ticker="AAPL", name="Apple Inc.",
+        sector=Sector.TECNOLOGIA, sub_sector="Hardware/Software",
+        geography=Geography.EUA, asset_class="ACAO_US",
+        risk_factors=[RiskFactor.JUROS_US, RiskFactor.DOLAR],
+        factor_sensitivity={"JUROS_US": -0.35, "DOLAR": -0.40, "CRESCIMENTO_PIB": 0.30},
+        market_cap_category="large", liquidity_score=100,
+    ),
+    "NVDA": AssetMetadata(
+        ticker="NVDA", name="NVIDIA Corp.",
+        sector=Sector.TECNOLOGIA, sub_sector="Semicondutores",
+        geography=Geography.EUA, asset_class="ACAO_US",
+        risk_factors=[RiskFactor.JUROS_US, RiskFactor.DOLAR],
+        factor_sensitivity={"JUROS_US": -0.45, "DOLAR": -0.35, "CRESCIMENTO_PIB": 0.50},
+        market_cap_category="large", liquidity_score=100,
+    ),
+    "MSFT": AssetMetadata(
+        ticker="MSFT", name="Microsoft Corp.",
+        sector=Sector.TECNOLOGIA, sub_sector="Software/Cloud",
+        geography=Geography.EUA, asset_class="ACAO_US",
+        risk_factors=[RiskFactor.JUROS_US, RiskFactor.DOLAR],
+        factor_sensitivity={"JUROS_US": -0.30, "DOLAR": -0.35, "CRESCIMENTO_PIB": 0.35},
+        market_cap_category="large", liquidity_score=100,
+    ),
+
+    # ── Cripto ──
+    "BTC": AssetMetadata(
+        ticker="BTC", name="Bitcoin",
+        sector=Sector.CRIPTO, sub_sector="Layer 1",
+        geography=Geography.GLOBAL, asset_class="CRIPTO",
+        risk_factors=[RiskFactor.CRIPTO_SENTIMENTO, RiskFactor.JUROS_US, RiskFactor.DOLAR],
+        factor_sensitivity={"CRIPTO_SENTIMENTO": 0.90, "JUROS_US": -0.40, "DOLAR": -0.30, "INFLACAO_US": -0.25},
+        market_cap_category="large", liquidity_score=100,
+    ),
+    "ETH": AssetMetadata(
+        ticker="ETH", name="Ethereum",
+        sector=Sector.CRIPTO, sub_sector="Layer 1 / Smart Contracts",
+        geography=Geography.GLOBAL, asset_class="CRIPTO",
+        risk_factors=[RiskFactor.CRIPTO_SENTIMENTO, RiskFactor.JUROS_US],
+        factor_sensitivity={"CRIPTO_SENTIMENTO": 0.85, "JUROS_US": -0.35, "DOLAR": -0.25},
+        market_cap_category="large", liquidity_score=99,
+    ),
+    "SOL": AssetMetadata(
+        ticker="SOL", name="Solana",
+        sector=Sector.CRIPTO, sub_sector="Layer 1 / High Performance",
+        geography=Geography.GLOBAL, asset_class="CRIPTO",
+        risk_factors=[RiskFactor.CRIPTO_SENTIMENTO, RiskFactor.JUROS_US],
+        factor_sensitivity={"CRIPTO_SENTIMENTO": 0.92, "JUROS_US": -0.30, "DOLAR": -0.20},
+        market_cap_category="mid", liquidity_score=95,
+    ),
+}
+
+
+class AssetMetadataRegistry:
+    """
+    Registry para lookup de metadados.
+    Se o ticker não está no registry estático, tenta inferir via yfinance.
+    """
+
+    def __init__(self):
+        self.registry = ASSET_REGISTRY
+        self._cache: dict[str, AssetMetadata] = {}
+
+    def get(self, ticker: str) -> AssetMetadata:
+        if ticker in self.registry:
+            return self.registry[ticker]
+        if ticker in self._cache:
+            return self._cache[ticker]
+        # Fallback: inferir via yfinance
+        metadata = self._infer_from_yfinance(ticker)
+        self._cache[ticker] = metadata
+        return metadata
+
+    def _infer_from_yfinance(self, ticker: str) -> AssetMetadata:
+        """
+        Tenta extrair setor, geografia e tipo do ativo via yfinance.
+        Se falhar, retorna metadados genéricos.
+        """
+        import yfinance as yf
+        try:
+            info = yf.Ticker(ticker).info
+            sector = self._map_yf_sector(info.get("sector", ""))
+            country = info.get("country", "")
+            geography = self._map_country(country)
+
+            return AssetMetadata(
+                ticker=ticker,
+                name=info.get("shortName", ticker),
+                sector=sector,
+                sub_sector=info.get("industry", "Não classificado"),
+                geography=geography,
+                asset_class=self._infer_asset_class(ticker, info),
+                risk_factors=self._infer_risk_factors(sector, geography),
+                factor_sensitivity={},  # Não consegue inferir automaticamente
+                market_cap_category=self._infer_market_cap(info.get("marketCap", 0)),
+                liquidity_score=50,  # Default conservador
+            )
+        except Exception:
+            return self._default_metadata(ticker)
+
+    def _map_yf_sector(self, yf_sector: str) -> Sector:
+        mapping = {
+            "Energy": Sector.PETROLEO_GAS,
+            "Basic Materials": Sector.MINERACAO,
+            "Financial Services": Sector.FINANCEIRO,
+            "Technology": Sector.TECNOLOGIA,
+            "Healthcare": Sector.SAUDE,
+            "Utilities": Sector.ENERGIA_ELETRICA,
+            "Consumer Cyclical": Sector.CONSUMO,
+            "Consumer Defensive": Sector.CONSUMO,
+            "Industrials": Sector.INDUSTRIAL,
+            "Real Estate": Sector.IMOBILIARIO,
+            "Communication Services": Sector.TELECOMUNICACOES,
+        }
+        return mapping.get(yf_sector, Sector.OUTRO)
+
+    def _map_country(self, country: str) -> Geography:
+        if country in ("Brazil", "Brasil"):
+            return Geography.BRASIL
+        elif country in ("United States", "US"):
+            return Geography.EUA
+        elif country in ("China", "Japan", "South Korea", "India", "Taiwan"):
+            return Geography.ASIA
+        elif country in ("United Kingdom", "Germany", "France", "Netherlands", "Switzerland"):
+            return Geography.EUROPA
+        return Geography.GLOBAL
+
+    def _infer_asset_class(self, ticker: str, info: dict) -> str:
+        if ticker.endswith("11.SA"):
+            return "FII"
+        elif ticker.endswith(".SA"):
+            return "ACAO_BR"
+        elif ticker in ("BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "MATIC", "LINK"):
+            return "CRIPTO"
+        return "ACAO_US"
+
+    def _infer_market_cap(self, cap: int) -> str:
+        if cap > 50_000_000_000:
+            return "large"
+        elif cap > 5_000_000_000:
+            return "mid"
+        return "small"
+
+    def _infer_risk_factors(self, sector: Sector, geo: Geography) -> list[RiskFactor]:
+        factors = []
+        if geo == Geography.BRASIL:
+            factors.extend([RiskFactor.SELIC, RiskFactor.RISCO_PAIS])
+        elif geo == Geography.EUA:
+            factors.extend([RiskFactor.JUROS_US, RiskFactor.DOLAR])
+        if sector == Sector.PETROLEO_GAS:
+            factors.append(RiskFactor.PETROLEO)
+        elif sector == Sector.MINERACAO:
+            factors.append(RiskFactor.MINERIO_FERRO)
+        elif sector == Sector.IMOBILIARIO:
+            factors.append(RiskFactor.MERCADO_IMOBILIARIO)
+        elif sector == Sector.CRIPTO:
+            factors.append(RiskFactor.CRIPTO_SENTIMENTO)
+        return factors
+
+    def _default_metadata(self, ticker: str) -> AssetMetadata:
+        return AssetMetadata(
+            ticker=ticker, name=ticker,
+            sector=Sector.OUTRO, sub_sector="Não classificado",
+            geography=Geography.GLOBAL, asset_class="ACAO_US",
+            risk_factors=[], factor_sensitivity={},
+            market_cap_category="mid", liquidity_score=50,
+        )
+```
+
+---
+
+## 3. Correlation Analyzer (correlation_analyzer.py)
+
+```python
+import numpy as np
+from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import squareform
+
+
+class CorrelationAnalyzer:
+    """
+    Calcula correlação entre todos os pares de ativos e identifica clusters
+    de ativos que se movem juntos.
+    """
+
+    def compute_correlation_matrix(
+        self,
+        price_histories: dict[str, list[float]],
+        period_days: int = 90,
+    ) -> CorrelationMatrix:
+        """
+        Calcula matriz de correlação de Pearson entre retornos diários.
+
+        Usa retornos (não preços) para evitar correlação espúria
+        causada por tendências comuns.
+        """
+        tickers = list(price_histories.keys())
+        n = len(tickers)
+
+        # Converte preços em retornos diários
+        returns = {}
+        for ticker, prices in price_histories.items():
+            # Pega últimos N dias
+            recent = prices[-period_days:] if len(prices) >= period_days else prices
+            daily_returns = [
+                (recent[i] - recent[i-1]) / recent[i-1]
+                for i in range(1, len(recent))
+                if recent[i-1] != 0
+            ]
+            returns[ticker] = daily_returns
+
+        # Alinha tamanhos (pega o menor comprimento comum)
+        min_len = min(len(r) for r in returns.values())
+        aligned = {t: r[-min_len:] for t, r in returns.items()}
+
+        # Matriz de correlação
+        matrix = np.zeros((n, n))
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    matrix[i][j] = 1.0
+                elif j > i:
+                    corr = np.corrcoef(
+                        aligned[tickers[i]],
+                        aligned[tickers[j]]
+                    )[0, 1]
+                    # Trata NaN (quando um ativo tem variância zero)
+                    if np.isnan(corr):
+                        corr = 0.0
+                    matrix[i][j] = round(corr, 4)
+                    matrix[j][i] = matrix[i][j]
+
+        return CorrelationMatrix(
+            tickers=tickers,
+            matrix=matrix.tolist(),
+            period_days=period_days,
+            calculated_at=datetime.now().isoformat(),
+        )
+
+    def find_clusters(
+        self,
+        corr_matrix: CorrelationMatrix,
+        asset_metadata: dict[str, AssetMetadata],
+        portfolio_weights: dict[str, float],
+        threshold: float = 0.60,
+    ) -> list[CorrelationCluster]:
+        """
+        Identifica clusters de ativos altamente correlacionados
+        usando hierarchical clustering.
+
+        Um cluster é perigoso quando:
+        1. Contém 2+ ativos com correlação > threshold
+        2. O peso combinado do cluster é > 30% da carteira
+        """
+        n = len(corr_matrix.tickers)
+        if n < 2:
+            return []
+
+        matrix = np.array(corr_matrix.matrix)
+
+        # Converte correlação em distância (1 - |corr|)
+        distance_matrix = 1 - np.abs(matrix)
+        np.fill_diagonal(distance_matrix, 0)
+
+        # Hierarchical clustering
+        condensed = squareform(distance_matrix)
+        Z = linkage(condensed, method='average')
+        cluster_labels = fcluster(Z, t=1 - threshold, criterion='distance')
+
+        # Agrupa tickers por cluster
+        clusters_raw: dict[int, list[str]] = {}
+        for i, label in enumerate(cluster_labels):
+            if label not in clusters_raw:
+                clusters_raw[label] = []
+            clusters_raw[label].append(corr_matrix.tickers[i])
+
+        # Constrói resultado
+        clusters = []
+        for cluster_id, tickers in clusters_raw.items():
+            if len(tickers) < 2:
+                continue  # Cluster de 1 ativo = não é cluster
+
+            # Correlação média intra-cluster
+            intra_corrs = []
+            for i, t1 in enumerate(tickers):
+                for t2 in tickers[i+1:]:
+                    c = corr_matrix.get_correlation(t1, t2)
+                    intra_corrs.append(abs(c))
+            avg_corr = np.mean(intra_corrs) if intra_corrs else 0
+
+            # Peso combinado
+            combined_weight = sum(portfolio_weights.get(t, 0) for t in tickers)
+
+            # Fator dominante (o mais comum entre os ativos do cluster)
+            all_factors = []
+            for t in tickers:
+                meta = asset_metadata.get(t)
+                if meta:
+                    all_factors.extend(meta.risk_factors)
+            dominant = max(set(all_factors), key=all_factors.count) if all_factors else RiskFactor.RISCO_PAIS
+
+            # Descrição de risco
+            ticker_list = ", ".join(tickers[:4])
+            if len(tickers) > 4:
+                ticker_list += f" e mais {len(tickers) - 4}"
+            risk_desc = (
+                f"{combined_weight:.0f}% da carteira está concentrada em ativos "
+                f"altamente correlacionados ({ticker_list}), "
+                f"expostos principalmente a {dominant.value}."
+            )
+
+            clusters.append(CorrelationCluster(
+                cluster_id=cluster_id,
+                tickers=tickers,
+                avg_intra_correlation=round(avg_corr, 3),
+                dominant_factor=dominant,
+                combined_weight_pct=round(combined_weight, 1),
+                risk_description=risk_desc,
+            ))
+
+        # Ordena por peso combinado (mais perigoso primeiro)
+        return sorted(clusters, key=lambda c: c.combined_weight_pct, reverse=True)
+```
+
+---
+
+## 4. Concentration Analyzer (concentration_analyzer.py)
+
+```python
+class ConcentrationAnalyzer:
+    """
+    Mede concentração da carteira em múltiplas dimensões:
+    setor, geografia, classe de ativo, e por ativo individual.
+    """
+
+    # Thresholds de concentração
+    SINGLE_ASSET_WARNING = 20    # % — um ativo > 20% da carteira
+    SINGLE_ASSET_CRITICAL = 35   # %
+    SECTOR_WARNING = 40          # % — um setor > 40%
+    SECTOR_CRITICAL = 60         # %
+    GEOGRAPHY_WARNING = 70       # % — uma geografia > 70%
+    ASSET_CLASS_WARNING = 50     # % — uma classe > 50%
+    HHI_MODERATE = 1500
+    HHI_HIGH = 2500
+
+    def analyze_all_dimensions(
+        self,
+        assets: list[dict],
+        metadata_registry: AssetMetadataRegistry,
+    ) -> dict[str, ConcentrationBreakdown]:
+        """
+        Analisa concentração em 4 dimensões.
+        assets: [{"ticker": "PETR4.SA", "current_value": 7780, ...}]
+        """
+        total_value = sum(a["current_value"] for a in assets)
+        if total_value == 0:
+            return {}
+
+        # Enriquece com metadados
+        enriched = []
+        for a in assets:
+            meta = metadata_registry.get(a["ticker"])
+            enriched.append({
+                **a,
+                "weight_pct": (a["current_value"] / total_value) * 100,
+                "metadata": meta,
+            })
+
+        return {
+            "individual": self._analyze_individual(enriched),
+            "sector": self._analyze_dimension(enriched, lambda e: e["metadata"].sector.value),
+            "geography": self._analyze_dimension(enriched, lambda e: e["metadata"].geography.value),
+            "asset_class": self._analyze_dimension(enriched, lambda e: e["metadata"].asset_class),
+        }
+
+    def _analyze_individual(self, enriched: list[dict]) -> ConcentrationBreakdown:
+        """Concentração por ativo individual."""
+        allocations = {e["ticker"]: round(e["weight_pct"], 1) for e in enriched}
+        sorted_alloc = sorted(allocations.items(), key=lambda x: x[1], reverse=True)
+        hhi = sum(w ** 2 for w in allocations.values())
+
+        warnings = []
+        for ticker, weight in sorted_alloc:
+            if weight >= self.SINGLE_ASSET_CRITICAL:
+                warnings.append(
+                    f"{ticker} representa {weight:.0f}% da carteira — "
+                    f"concentração CRÍTICA em um único ativo."
+                )
+            elif weight >= self.SINGLE_ASSET_WARNING:
+                warnings.append(
+                    f"{ticker} representa {weight:.0f}% da carteira — "
+                    f"considere reduzir a exposição."
+                )
+
+        top_values = [w for _, w in sorted_alloc]
+
+        return ConcentrationBreakdown(
+            dimension="individual",
+            allocations=dict(sorted_alloc),
+            hhi_index=round(hhi, 0),
+            top_1_pct=round(top_values[0], 1) if top_values else 0,
+            top_3_pct=round(sum(top_values[:3]), 1) if len(top_values) >= 3 else round(sum(top_values), 1),
+            warnings=warnings,
+        )
+
+    def _analyze_dimension(
+        self,
+        enriched: list[dict],
+        group_fn,
+    ) -> ConcentrationBreakdown:
+        """Concentração genérica por qualquer dimensão."""
+        groups: dict[str, float] = {}
+        for e in enriched:
+            key = group_fn(e)
+            groups[key] = groups.get(key, 0) + e["weight_pct"]
+
+        # Arredonda
+        groups = {k: round(v, 1) for k, v in groups.items()}
+        sorted_groups = sorted(groups.items(), key=lambda x: x[1], reverse=True)
+        hhi = sum(w ** 2 for w in groups.values())
+
+        warnings = []
+        dimension = "setor"  # Inferido pelo contexto
+
+        for name, weight in sorted_groups:
+            if weight >= self.SECTOR_CRITICAL:
+                warnings.append(
+                    f"{name} representa {weight:.0f}% da carteira — "
+                    f"concentração CRÍTICA. Risco sistêmico alto."
+                )
+            elif weight >= self.SECTOR_WARNING:
+                warnings.append(
+                    f"{name} representa {weight:.0f}% da carteira — "
+                    f"considere diversificar para outros setores."
+                )
+
+        if hhi >= self.HHI_HIGH:
+            warnings.append(
+                f"Índice HHI de {hhi:.0f} indica carteira MUITO concentrada "
+                f"(acima de {self.HHI_HIGH})."
+            )
+        elif hhi >= self.HHI_MODERATE:
+            warnings.append(
+                f"Índice HHI de {hhi:.0f} indica concentração moderada."
+            )
+
+        top_values = [w for _, w in sorted_groups]
+
+        return ConcentrationBreakdown(
+            dimension="aggregated",
+            allocations=dict(sorted_groups),
+            hhi_index=round(hhi, 0),
+            top_1_pct=round(top_values[0], 1) if top_values else 0,
+            top_3_pct=round(sum(top_values[:3]), 1) if len(top_values) >= 3 else round(sum(top_values), 1),
+            warnings=warnings,
+        )
+```
+
+---
+
+## 5. Factor Exposure (factor_exposure.py)
+
+```python
+class FactorExposureAnalyzer:
+    """
+    Calcula a exposição agregada da carteira a cada fator de risco.
+    Exemplo: se 30% da carteira é PETR4 (sensibilidade 0.85 ao petróleo)
+    e 10% é PRIO3 (sensibilidade 0.90), a exposição ao petróleo é:
+    (0.30 * 0.85) + (0.10 * 0.90) = 0.345 → score 34.5
+    """
+
+    EXPOSURE_THRESHOLDS = {
+        "low": 15,
+        "medium": 30,
+        "high": 50,
+        "critical": 70,
+    }
+
+    HEDGE_SUGGESTIONS = {
+        RiskFactor.PETROLEO: "Considere posição em empresas de energia renovável ou hedge via contratos futuros de petróleo.",
+        RiskFactor.MINERIO_FERRO: "Diversifique para setores não-cíclicos (utilities, saúde) para reduzir exposição a commodities.",
+        RiskFactor.DOLAR: "Ativos dolarizados na carteira podem servir de hedge natural. Considere ETFs de renda fixa americana.",
+        RiskFactor.SELIC: "Carteira sensível a juros. Em ciclo de alta da Selic, prefira FIIs de recebíveis e pós-fixados.",
+        RiskFactor.JUROS_US: "Exposição a juros americanos. Em ciclo de alta, prefira value stocks a growth stocks.",
+        RiskFactor.INFLACAO_BR: "Considere ativos indexados ao IPCA (Tesouro IPCA+, FIIs de tijolo com contratos reajustáveis).",
+        RiskFactor.RISCO_PAIS: "Alta exposição ao risco Brasil. Diversifique para ativos internacionais (ETFs globais, BDRs).",
+        RiskFactor.CRIPTO_SENTIMENTO: "Mercado cripto é altamente volátil. Considere limitar a exposição total a 5-15% da carteira.",
+        RiskFactor.MERCADO_IMOBILIARIO: "Concentração em imobiliário. Diversifique entre segmentos (logística, lajes, recebíveis).",
+    }
+
+    def analyze(
+        self,
+        assets: list[dict],
+        metadata_registry: AssetMetadataRegistry,
+    ) -> list[FactorExposure]:
+        """
+        Para cada fator de risco, calcula a exposição ponderada da carteira.
+        """
+        total_value = sum(a["current_value"] for a in assets)
+        if total_value == 0:
+            return []
+
+        # Agrupa exposição por fator
+        factor_contributions: dict[str, list[dict]] = {}
+
+        for a in assets:
+            meta = metadata_registry.get(a["ticker"])
+            weight = a["current_value"] / total_value
+
+            for factor in meta.risk_factors:
+                factor_name = factor.value
+                sensitivity = meta.factor_sensitivity.get(factor.name, 0.5)
+                # Default 0.5 se não mapeado
+
+                if factor_name not in factor_contributions:
+                    factor_contributions[factor_name] = []
+
+                factor_contributions[factor_name].append({
+                    "ticker": a["ticker"],
+                    "weight_pct": round(weight * 100, 1),
+                    "sensitivity": sensitivity,
+                    "weighted_exposure": weight * abs(sensitivity),
+                })
+
+        # Calcula score por fator
+        exposures = []
+        for factor_name, contributors in factor_contributions.items():
+            total_exposure = sum(c["weighted_exposure"] for c in contributors)
+            score = round(total_exposure * 100, 1)  # Normaliza para 0-100
+
+            # Determina nível de risco
+            risk_level = "low"
+            for level, threshold in sorted(
+                self.EXPOSURE_THRESHOLDS.items(),
+                key=lambda x: x[1],
+                reverse=True
+            ):
+                if score >= threshold:
+                    risk_level = level
+                    break
+
+            # Busca o enum do fator
+            factor_enum = None
+            for rf in RiskFactor:
+                if rf.value == factor_name:
+                    factor_enum = rf
+                    break
+
+            hedge = None
+            if risk_level in ("high", "critical") and factor_enum:
+                hedge = self.HEDGE_SUGGESTIONS.get(factor_enum)
+
+            exposures.append(FactorExposure(
+                factor=factor_enum or RiskFactor.RISCO_PAIS,
+                exposure_score=score,
+                contributing_assets=sorted(
+                    contributors,
+                    key=lambda c: c["weighted_exposure"],
+                    reverse=True
+                ),
+                risk_level=risk_level,
+                hedge_suggestion=hedge,
+            ))
+
+        return sorted(exposures, key=lambda e: e.exposure_score, reverse=True)
+```
+
+---
+
+## 6. Recommendation Adjuster (recommendation_adjuster.py)
+
+A peça que conecta tudo: **ajusta as recomendações individuais com base no contexto do portfólio inteiro**.
+
+```python
+class RecommendationAdjuster:
+    """
+    Ajusta scores e recomendações individuais considerando:
+    1. Se vender um ativo melhora a diversificação → reduz score (incentiva venda)
+    2. Se manter um ativo piora a concentração → reduz score
+    3. Se um ativo é o único representante de um setor → bônus de diversificação
+    4. Se múltiplos ativos no mesmo cluster têm recomendação RETIRAR →
+       prioriza o pior e pode manter os outros
+    """
+
+    # Magnitude dos ajustes (em pontos no score 0-100)
+    CONCENTRATION_PENALTY_MAX = 12       # Penalidade máxima por concentração
+    DIVERSIFICATION_BONUS_MAX = 8        # Bônus máximo por diversificação
+    CLUSTER_REDUNDANCY_PENALTY = 10      # Penalidade por redundância em cluster
+    SINGLE_SECTOR_REPRESENTATIVE_BONUS = 6  # Bônus por ser único no setor
+
+    def adjust(
+        self,
+        individual_recommendations: dict[str, "AggregatedScore"],
+        concentration: dict[str, ConcentrationBreakdown],
+        clusters: list[CorrelationCluster],
+        factor_exposures: list[FactorExposure],
+        asset_metadata: dict[str, AssetMetadata],
+        portfolio_weights: dict[str, float],
+    ) -> list[RecommendationAdjustment]:
+        """
+        Retorna lista de ajustes aplicados, incluindo os que não mudaram
+        a recomendação final (para transparência).
+        """
+        adjustments = []
+
+        for ticker, rec in individual_recommendations.items():
+            delta = 0.0
+            reasons = []
+            meta = asset_metadata.get(ticker)
+            weight = portfolio_weights.get(ticker, 0)
+
+            # ── 1. Penalidade por concentração individual ──
+            if weight >= 35:
+                penalty = self.CONCENTRATION_PENALTY_MAX
+                delta -= penalty
+                reasons.append(
+                    f"{ticker} representa {weight:.0f}% da carteira — "
+                    f"penalidade de {penalty} pontos por concentração crítica."
+                )
+            elif weight >= 20:
+                penalty = self.CONCENTRATION_PENALTY_MAX * 0.5
+                delta -= penalty
+                reasons.append(
+                    f"{ticker} representa {weight:.0f}% da carteira — "
+                    f"penalidade de {penalty:.0f} pontos por concentração alta."
+                )
+
+            # ── 2. Penalidade por concentração setorial ──
+            if meta and "sector" in concentration:
+                sector_name = meta.sector.value
+                sector_weight = concentration["sector"].allocations.get(sector_name, 0)
+                if sector_weight >= 60:
+                    penalty = self.CONCENTRATION_PENALTY_MAX * 0.8
+                    delta -= penalty
+                    reasons.append(
+                        f"Setor {sector_name} concentra {sector_weight:.0f}% da carteira — "
+                        f"penalidade de {penalty:.0f} pontos."
+                    )
+                elif sector_weight >= 40:
+                    penalty = self.CONCENTRATION_PENALTY_MAX * 0.4
+                    delta -= penalty
+                    reasons.append(
+                        f"Setor {sector_name} concentra {sector_weight:.0f}% da carteira — "
+                        f"penalidade moderada de {penalty:.0f} pontos."
+                    )
+
+            # ── 3. Bônus se for o único representante do setor ──
+            if meta:
+                sector_assets = [
+                    t for t, m in asset_metadata.items()
+                    if m.sector == meta.sector and t != ticker
+                ]
+                if len(sector_assets) == 0:
+                    delta += self.SINGLE_SECTOR_REPRESENTATIVE_BONUS
+                    reasons.append(
+                        f"{ticker} é o único ativo do setor {meta.sector.value} — "
+                        f"bônus de {self.SINGLE_SECTOR_REPRESENTATIVE_BONUS} pontos por diversificação."
+                    )
+
+            # ── 4. Penalidade por redundância em cluster ──
+            for cluster in clusters:
+                if ticker in cluster.tickers and len(cluster.tickers) >= 3:
+                    # Se o cluster é grande e pesado, penaliza os piores ativos nele
+                    cluster_recs = {
+                        t: individual_recommendations[t].final_score
+                        for t in cluster.tickers
+                        if t in individual_recommendations
+                    }
+                    sorted_by_score = sorted(cluster_recs.items(), key=lambda x: x[1])
+
+                    # Penaliza os piores do cluster mais forte
+                    worst_half = [t for t, _ in sorted_by_score[:len(sorted_by_score)//2]]
+                    if ticker in worst_half and cluster.combined_weight_pct >= 30:
+                        delta -= self.CLUSTER_REDUNDANCY_PENALTY
+                        reasons.append(
+                            f"{ticker} faz parte de um cluster de {len(cluster.tickers)} ativos "
+                            f"correlacionados ({cluster.combined_weight_pct:.0f}% da carteira). "
+                            f"Está entre os piores do grupo — penalidade de "
+                            f"{self.CLUSTER_REDUNDANCY_PENALTY} pontos por redundância."
+                        )
+
+            # ── 5. Penalidade por exposição crítica a fator de risco ──
+            if meta:
+                for exposure in factor_exposures:
+                    if exposure.risk_level == "critical" and exposure.factor in meta.risk_factors:
+                        # Verifica se este ativo contribui significativamente
+                        for contributor in exposure.contributing_assets:
+                            if contributor["ticker"] == ticker and contributor["weight_pct"] >= 10:
+                                penalty = 5
+                                delta -= penalty
+                                reasons.append(
+                                    f"Carteira com exposição CRÍTICA a {exposure.factor.value}. "
+                                    f"{ticker} contribui com {contributor['weight_pct']:.0f}% "
+                                    f"dessa exposição — penalidade de {penalty} pontos."
+                                )
+                                break
+
+            # ── Calcula score ajustado ──
+            adjusted_score = max(0, min(100, rec.final_score + delta))
+            adjusted_recommendation = self._score_to_recommendation(adjusted_score)
+
+            adjustments.append(RecommendationAdjustment(
+                ticker=ticker,
+                original_recommendation=rec.recommendation,
+                original_score=round(rec.final_score, 1),
+                adjusted_recommendation=adjusted_recommendation,
+                adjusted_score=round(adjusted_score, 1),
+                adjustment_delta=round(delta, 1),
+                adjustment_reasons=reasons if reasons else ["Nenhum ajuste de portfólio aplicado."],
+            ))
+
+        return adjustments
+
+    def _score_to_recommendation(self, score: float) -> str:
+        if score >= 65:
+            return "MANTER"
+        elif score <= 35:
+            return "RETIRAR"
+        return "REBALANCEAR"
+```
+
+---
+
+## 7. Diversification Scorer (diversification_scorer.py)
+
+```python
+class DiversificationScorer:
+    """Score consolidado de quão bem diversificada está a carteira."""
+
+    def calculate(
+        self,
+        concentration: dict[str, ConcentrationBreakdown],
+        clusters: list[CorrelationCluster],
+        factor_exposures: list[FactorExposure],
+    ) -> DiversificationScore:
+
+        # Score por dimensão (invertido: HHI alto = score baixo)
+        sector_hhi = concentration.get("sector", ConcentrationBreakdown("", {}, 10000, 100, 100, [])).hhi_index
+        geo_hhi = concentration.get("geography", ConcentrationBreakdown("", {}, 10000, 100, 100, [])).hhi_index
+        class_hhi = concentration.get("asset_class", ConcentrationBreakdown("", {}, 10000, 100, 100, [])).hhi_index
+
+        sector_score = self._hhi_to_score(sector_hhi)
+        geo_score = self._hhi_to_score(geo_hhi)
+        class_score = self._hhi_to_score(class_hhi)
+
+        # Score de correlação (penaliza clusters grandes e pesados)
+        corr_penalty = sum(
+            min(c.combined_weight_pct * c.avg_intra_correlation * 0.5, 30)
+            for c in clusters
+        )
+        correlation_score = max(0, 100 - corr_penalty)
+
+        # Score de fatores (penaliza exposições altas)
+        factor_penalty = sum(
+            15 if e.risk_level == "critical" else
+            8 if e.risk_level == "high" else
+            3 if e.risk_level == "medium" else 0
+            for e in factor_exposures
+        )
+        factor_score = max(0, 100 - factor_penalty)
+
+        # Score geral (média ponderada)
+        overall = (
+            sector_score * 0.25 +
+            geo_score * 0.15 +
+            class_score * 0.20 +
+            correlation_score * 0.25 +
+            factor_score * 0.15
+        )
+
+        grade = self._score_to_grade(overall)
+        summary = self._generate_summary(overall, concentration, clusters, factor_exposures)
+        suggestions = self._generate_suggestions(concentration, clusters, factor_exposures)
+
+        return DiversificationScore(
+            overall_score=round(overall, 1),
+            sector_score=round(sector_score, 1),
+            geography_score=round(geo_score, 1),
+            asset_class_score=round(class_score, 1),
+            correlation_score=round(correlation_score, 1),
+            factor_score=round(factor_score, 1),
+            grade=grade,
+            summary=summary,
+            improvement_suggestions=suggestions,
+        )
+
+    def _hhi_to_score(self, hhi: float) -> float:
+        """Converte HHI (0-10000) em score (0-100). HHI 0 = 100, HHI 10000 = 0."""
+        return max(0, min(100, 100 - (hhi / 100)))
+
+    def _score_to_grade(self, score: float) -> str:
+        if score >= 80: return "A"
+        if score >= 65: return "B"
+        if score >= 50: return "C"
+        if score >= 35: return "D"
+        return "F"
+
+    def _generate_summary(self, score, concentration, clusters, factors) -> str:
+        """Gera resumo em linguagem natural."""
+        if score >= 80:
+            return "Carteira bem diversificada com exposição equilibrada entre setores, geografias e fatores de risco."
+        elif score >= 65:
+            return "Carteira moderadamente diversificada. Existem oportunidades de melhoria em concentração setorial ou geográfica."
+        elif score >= 50:
+            warnings = []
+            for dim, breakdown in concentration.items():
+                if breakdown.warnings:
+                    warnings.append(breakdown.warnings[0])
+            return f"Carteira com diversificação abaixo do ideal. {warnings[0] if warnings else ''}"
+        else:
+            cluster_desc = ""
+            if clusters:
+                c = clusters[0]
+                cluster_desc = f" {c.risk_description}"
+            return f"Carteira POUCO diversificada com riscos de concentração significativos.{cluster_desc}"
+
+    def _generate_suggestions(self, concentration, clusters, factors) -> list[str]:
+        """Gera sugestões acionáveis de melhoria."""
+        suggestions = []
+
+        # Sugestão por setor
+        sector = concentration.get("sector")
+        if sector:
+            sorted_sectors = sorted(sector.allocations.items(), key=lambda x: x[1], reverse=True)
+            if sorted_sectors and sorted_sectors[0][1] >= 40:
+                top_sector = sorted_sectors[0][0]
+                suggestions.append(
+                    f"Reduza exposição ao setor {top_sector} (atualmente {sorted_sectors[0][1]:.0f}%). "
+                    f"Considere diversificar para setores defensivos como Saúde ou Utilities."
+                )
+
+        # Sugestão por geografia
+        geo = concentration.get("geography")
+        if geo and geo.allocations:
+            sorted_geo = sorted(geo.allocations.items(), key=lambda x: x[1], reverse=True)
+            if sorted_geo[0][1] >= 80:
+                suggestions.append(
+                    f"Carteira {sorted_geo[0][1]:.0f}% concentrada em {sorted_geo[0][0]}. "
+                    f"Considere ETFs internacionais (IVVB11, NASD11) para diversificação geográfica."
+                )
+
+        # Sugestão por cluster
+        for cluster in clusters[:2]:
+            if cluster.combined_weight_pct >= 30:
+                worst = cluster.tickers[-1]  # Último por score
+                suggestions.append(
+                    f"Cluster de ativos correlacionados ({', '.join(cluster.tickers[:3])}) "
+                    f"soma {cluster.combined_weight_pct:.0f}% da carteira. "
+                    f"Considere reduzir posição em {worst} para diminuir a correlação."
+                )
+
+        # Sugestão por fator
+        for exposure in factors:
+            if exposure.hedge_suggestion and exposure.risk_level in ("high", "critical"):
+                suggestions.append(exposure.hedge_suggestion)
+
+        return suggestions[:5]  # Máximo 5 sugestões
+```
+
+---
+
+## 8. Orchestrator (orchestrator.py)
+
+```python
+class PortfolioIntelligenceOrchestrator:
+    """
+    Ponto de entrada único que coordena todas as análises de portfólio
+    e retorna o resultado consolidado.
+    """
+
+    def __init__(self):
+        self.metadata_registry = AssetMetadataRegistry()
+        self.correlation_analyzer = CorrelationAnalyzer()
+        self.concentration_analyzer = ConcentrationAnalyzer()
+        self.factor_analyzer = FactorExposureAnalyzer()
+        self.diversification_scorer = DiversificationScorer()
+        self.recommendation_adjuster = RecommendationAdjuster()
+
+    async def analyze_portfolio(
+        self,
+        portfolio_id: UUID,
+        assets: list[dict],
+        price_histories: dict[str, list[float]],
+        individual_recommendations: dict[str, "AggregatedScore"],
+    ) -> PortfolioIntelligenceResult:
+        """
+        Fluxo completo:
+        1. Enriquece ativos com metadados
+        2. Calcula matriz de correlação
+        3. Identifica clusters
+        4. Analisa concentração
+        5. Calcula exposição a fatores
+        6. Score de diversificação
+        7. Ajusta recomendações individuais
+        """
+
+        total_value = sum(a["current_value"] for a in assets)
+        portfolio_weights = {
+            a["ticker"]: (a["current_value"] / total_value) * 100
+            for a in assets
+        } if total_value > 0 else {}
+
+        asset_metadata = {
+            a["ticker"]: self.metadata_registry.get(a["ticker"])
+            for a in assets
+        }
+
+        # 1. Correlação
+        corr_matrix = self.correlation_analyzer.compute_correlation_matrix(
+            price_histories, period_days=90
+        )
+
+        # 2. Clusters
+        clusters = self.correlation_analyzer.find_clusters(
+            corr_matrix, asset_metadata, portfolio_weights
+        )
+
+        # 3. Concentração
+        concentration = self.concentration_analyzer.analyze_all_dimensions(
+            assets, self.metadata_registry
+        )
+
+        # 4. Exposição a fatores
+        factor_exposures = self.factor_analyzer.analyze(
+            assets, self.metadata_registry
+        )
+
+        # 5. Score de diversificação
+        diversification = self.diversification_scorer.calculate(
+            concentration, clusters, factor_exposures
+        )
+
+        # 6. Ajusta recomendações
+        adjusted = self.recommendation_adjuster.adjust(
+            individual_recommendations=individual_recommendations,
+            concentration=concentration,
+            clusters=clusters,
+            factor_exposures=factor_exposures,
+            asset_metadata=asset_metadata,
+            portfolio_weights=portfolio_weights,
+        )
+
+        return PortfolioIntelligenceResult(
+            correlation_matrix=corr_matrix,
+            clusters=clusters,
+            concentration=concentration,
+            factor_exposures=factor_exposures,
+            diversification_score=diversification,
+            adjusted_recommendations=adjusted,
+            rebalance_suggestions=diversification.improvement_suggestions,
+            analyzed_at=datetime.now().isoformat(),
+        )
+```
+
+---
+
+## 9. Endpoints da API
+
+```python
+# routers/portfolio_intelligence.py
+
+@router.get("/portfolios/{portfolio_id}/intelligence")
+async def get_portfolio_intelligence(
+    portfolio_id: UUID,
+    correlation_period: int = Query(90, ge=30, le=365),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Retorna análise completa de inteligência de portfólio:
+    correlação, clusters, concentração, exposição a fatores,
+    score de diversificação e recomendações ajustadas.
+    """
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/correlation-matrix")
+async def get_correlation_matrix(
+    portfolio_id: UUID,
+    period_days: int = Query(90, ge=30, le=365),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna apenas a matriz de correlação."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/concentration")
+async def get_concentration(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna análise de concentração por setor, geografia, classe."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/factor-exposure")
+async def get_factor_exposure(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna exposição a fatores de risco."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/diversification-score")
+async def get_diversification_score(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna score de diversificação com grade e sugestões."""
+    pass
+```
+
+---
+
+## 10. Prompt de UI — Componentes de Portfólio Intelligence
+
+Adicionar ao prompt de design do frontend:
+
+### Card "Score de Diversificação" (Dashboard)
+- Nota grande: "B" em Fraunces 64px com cor condicional (A=verde, B=verde-lima, C=âmbar, D=coral, F=vermelho)
+- Score numérico: "68/100" em JetBrains Mono abaixo
+- 5 mini-barras horizontais: Setor | Geografia | Classe | Correlação | Fatores
+- Resumo em 1 linha cinza abaixo
+- Click expande para sugestões de melhoria
+
+### Card "Matriz de Correlação" (Página Carteira)
+- Heatmap interativo NxN. Cores: azul escuro (-1) → branco (0) → coral (+1)
+- Hover mostra valor exato e nomes dos ativos
+- Destaque automático de pares com correlação > 0.7 (borda accent pulsante)
+- Toggle: 30d | 90d | 180d | 1a
+
+### Card "Clusters de Risco" (Página Carteira)
+- Visualização de bolhas agrupadas. Cada bolha = ativo, tamanho = peso na carteira
+- Bolhas do mesmo cluster ficam próximas e compartilham cor de fundo
+- Label no cluster: fator dominante + peso combinado
+- Animação suave de agrupamento no load
+
+### Card "Exposição a Fatores" (Página Carteira)
+- Bar chart horizontal. Cada barra = fator de risco
+- Comprimento = exposure_score. Cor = risk_level (verde/âmbar/coral/vermelho)
+- Hover mostra ativos contribuintes
+- Se risk_level = "high" ou "critical", badge de alerta + sugestão de hedge inline
+
+### Card "Concentração" (Página Carteira)
+- 3 donut charts lado a lado: Por Setor | Por Geografia | Por Classe
+- Estilo igual ao donut do dashboard (arco 270°, labels externos)
+- Abaixo de cada donut: HHI Index com cor condicional
+
+### Card "Recomendações Ajustadas" (Página Carteira)
+- Tabela comparativa: Ticker | Rec. Original | Score Original | Rec. Ajustada | Score Ajustado | Delta
+- Delta positivo em verde, negativo em coral
+- Click na row expande motivos do ajuste
+- Badges mudando de cor se a recomendação alterou (ex: MANTER → RETIRAR = destaque coral)
+
+---
+
+## Resumo das Mudanças
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Análise de ativos | Individual, isolada | Individual + contextual (portfólio inteiro) |
+| Correlação | Não existia | Matriz NxN + clusters hierárquicos |
+| Concentração | Não existia | Por setor, geografia, classe e individual + HHI |
+| Fatores de risco | Não existia | Mapeamento de 11 fatores com sensibilidade por ativo |
+| Diversificação | Não medida | Score 0-100 com grade A-F e sugestões |
+| Recomendações | Baseadas só no ativo | Ajustadas por concentração, correlação e fatores |
+| Registry de ativos | Não existia | 20+ ativos mapeados + fallback via yfinance |
+| Sugestões de hedge | Não existia | Sugestões contextuais por fator de risco |

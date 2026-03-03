@@ -64,6 +64,8 @@ Full-stack investment portfolio monitoring application with real-time analysis, 
 - `/api/v1/assets/*` - Asset management
 - `/api/v1/alerts/*` - Alert management
 - `/api/v1/dashboard` - Dashboard data
+- `/api/v1/portfolios/:id/backtest` - Start backtest (POST), history (GET /history)
+- `/api/v1/backtest/:runId` - Status (GET), full result (/full), equity curve (/equity-curve), trades (/trades), delete (DELETE)
 
 ## Demo Credentials
 - Email: demo@investmonitor.com
@@ -100,3 +102,36 @@ Score = Σ (pillar_score × risk_adjusted_weight)
 Each asset class has 3 weight profiles (CONSERVADOR/MODERADO/AGRESSIVO).
 Example ACAO_BR Moderado: technical 30%, fundamental 35%, sentiment 15%, macro 20%
 Example FII Conservador: technical 10%, fundamental 55%, sentiment 5%, macro 30%
+
+## Backtesting Module
+Located in `server/backtesting/`:
+- **types.ts** - BacktestConfig, SimulatedTrade, PortfolioSnapshot, BacktestMetrics, BacktestResult, etc.
+- **data-loader.ts** - Seeded random walk price generator per asset class (volatility/trend varies)
+- **trade-simulator.ts** - Executes recommendation-driven trades with transaction costs, slippage, Brazilian tax rules
+- **metrics-calculator.ts** - Return, risk (Sharpe/Sortino/Calmar), drawdown, recommendation accuracy, benchmark comparison
+- **simulation-runner.ts** - Walk-forward simulation engine (no lookahead), integrates recommendation engine
+- **index.ts** - Barrel exports
+
+### Trade Rules
+- RETIRAR confidence >= 60 → sell 100%
+- RETIRAR confidence 40-59 → sell 50%
+- REBALANCEAR confidence >= 50 → sell 30%
+- MANTER → hold
+
+### Tax Rules (BR simplified)
+- Stocks: 15% on profit (exempt if monthly sales <= R$20k)
+- FII: 20% on profit (no exemption)
+- Crypto: 15% on profit (exempt if monthly sales <= R$35k)
+- ETF: 15% on profit
+
+### Accuracy Evaluation
+- MANTER correct if price didn't drop >2% in 30 days
+- RETIRAR correct if price dropped or stayed flat (<= +2% in 30 days)
+- REBALANCEAR correct if price moved >3% in either direction in 30 days
+
+### Database Tables
+- `backtest_runs` - Config, summary metrics, full JSONB result
+- `backtest_trades` - Individual simulated trades per run (includes costBasis, pnl fields)
+
+### Frontend Page: `/backtest`
+Config form → 6 hero metric cards → equity curve chart → drawdown chart → recommendation accuracy → benchmark table → trades table (paginated) → cost breakdown → history list

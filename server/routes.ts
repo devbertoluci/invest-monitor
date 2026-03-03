@@ -16,6 +16,24 @@ import {
   insertTransactionSchema,
   insertAlertSchema,
 } from "@shared/schema";
+import { runBacktest } from "./backtesting";
+import type { BacktestConfig } from "./backtesting";
+import { z } from "zod";
+
+const backtestConfigSchema = z.object({
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  initialCapital: z.number().positive().max(100000000).default(100000),
+  analysisFrequency: z.enum(["daily", "weekly", "biweekly", "monthly"]).default("weekly"),
+  includeTransactionCosts: z.boolean().default(true),
+  transactionCostPct: z.number().min(0).max(5).default(0.03),
+  includeSlippage: z.boolean().default(true),
+  slippagePct: z.number().min(0).max(5).default(0.05),
+  includeTaxes: z.boolean().default(true),
+  benchmarkTickers: z.array(z.string()).default(["^BVSP", "CDI"]),
+  riskProfileOverride: z.string().nullable().default(null),
+  rebalanceOnRecommendation: z.boolean().default(true),
+});
 
 async function verifyAssetOwnership(assetId: string, userId: string): Promise<boolean> {
   const asset = await storage.getAsset(assetId);
@@ -396,6 +414,183 @@ export async function registerRoutes(
       topPerformers: sorted.slice(0, 3),
       worstPerformers: sorted.slice(-3).reverse(),
     });
+  });
+
+  // ── Backtest Routes ──
+
+  app.post("/api/v1/portfolios/:id/backtest", authMiddleware, async (req, res) => {
+    try {
+      const userId = (req as any).userId;
+      const portfolio = await storage.getPortfolio(req.params.id);
+      if (!portfolio || portfolio.userId !== userId) {
+        return res.status(404).json({ message: "Carteira nao encontrada" });
+      }
+
+      const parsed = backtestConfigSchema.parse(req.body);
+
+      if (new Date(parsed.startDate) >= new Date(parsed.endDate)) {
+        return res.status(400).json({ message: "startDate deve ser anterior a endDate" });
+      }
+      if (new Date(parsed.endDate) > new Date()) {
+        return res.status(400).json({ message: "endDate nao pode ser futura" });
+      }
+
+      const config: BacktestConfig = {
+        portfolioId: req.params.id,
+        ...parsed,
+      };
+
+      const run = await storage.createBacktestRun(userId, {
+        portfolioId: req.params.id,
+        config,
+        status: "RUNNING",
+      });
+      await storage.updateBacktestRun(run.id, { startedAt: new Date() } as any);
+
+      const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+      const user = await storage.getUser(userId);
+
+      const assetsForBacktest = assetsList.map(a => ({
+        ticker: a.ticker,
+        assetType: a.assetType,
+        quantity: parseFloat(a.quantity || "0"),
+        averagePrice: parseFloat(a.averagePrice || "0"),
+      }));
+
+      const result = await runBacktest(config, assetsForBacktest, user?.riskProfile || "MODERADO");
+
+      await storage.updateBacktestRun(run.id, {
+        status: "COMPLETED",
+        completedAt: new Date(),
+        durationSeconds: result.durationSeconds.toFixed(2),
+        totalReturnPct: result.metrics.totalReturnPct.toFixed(2),
+        annualizedReturnPct: result.metrics.annualizedReturnPct.toFixed(2),
+        sharpeRatio: result.metrics.sharpeRatio.toFixed(3),
+        maxDrawdownPct: result.metrics.maxDrawdownPct.toFixed(2),
+        accuracyPct: result.metrics.accuracyPct.toFixed(1),
+        totalTrades: result.metrics.totalTrades,
+        fullResult: result as any,
+      } as any);
+
+      for (const trade of result.trades) {
+        await storage.createBacktestTrade({
+          backtestRunId: run.id,
+          date: trade.date,
+          ticker: trade.ticker,
+          action: trade.action,
+          quantity: trade.quantity.toString(),
+          price: trade.price.toString(),
+          totalValue: trade.totalValue.toString(),
+          costBasis: trade.costBasis.toString(),
+          transactionCost: trade.transactionCost.toString(),
+          slippageCost: trade.slippageCost.toString(),
+          taxAmount: trade.taxAmount.toString(),
+          netValue: trade.netValue.toString(),
+          pnl: trade.pnl.toString(),
+          recommendationScore: trade.recommendationScore?.toString(),
+          recommendationConfidence: trade.recommendationConfidence?.toString(),
+          reason: trade.reason,
+        });
+      }
+
+      res.json({ runId: run.id, status: "COMPLETED", metrics: result.metrics });
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro ao executar backtest" });
+    }
+  });
+
+  app.get("/api/v1/backtest/:runId", authMiddleware, async (req, res) => {
+    const run = await storage.getBacktestRun(req.params.runId);
+    if (!run) return res.status(404).json({ message: "Backtest nao encontrado" });
+    const portfolio = await storage.getPortfolio(run.portfolioId);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Backtest nao encontrado" });
+    }
+
+    res.json({
+      id: run.id,
+      portfolioId: run.portfolioId,
+      status: run.status,
+      config: run.config,
+      metricsSummary: {
+        totalReturnPct: run.totalReturnPct,
+        annualizedReturnPct: run.annualizedReturnPct,
+        sharpeRatio: run.sharpeRatio,
+        maxDrawdownPct: run.maxDrawdownPct,
+        accuracyPct: run.accuracyPct,
+        totalTrades: run.totalTrades,
+      },
+      durationSeconds: run.durationSeconds,
+      startedAt: run.startedAt,
+      completedAt: run.completedAt,
+      createdAt: run.createdAt,
+    });
+  });
+
+  app.get("/api/v1/backtest/:runId/full", authMiddleware, async (req, res) => {
+    const run = await storage.getBacktestRun(req.params.runId);
+    if (!run) return res.status(404).json({ message: "Backtest nao encontrado" });
+    const portfolio = await storage.getPortfolio(run.portfolioId);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Backtest nao encontrado" });
+    }
+    res.json(run.fullResult || {});
+  });
+
+  app.get("/api/v1/backtest/:runId/equity-curve", authMiddleware, async (req, res) => {
+    const run = await storage.getBacktestRun(req.params.runId);
+    if (!run) return res.status(404).json({ message: "Backtest nao encontrado" });
+    const portfolio = await storage.getPortfolio(run.portfolioId);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Backtest nao encontrado" });
+    }
+    const fullResult = run.fullResult as any;
+    res.json(fullResult?.equityCurve || []);
+  });
+
+  app.get("/api/v1/backtest/:runId/trades", authMiddleware, async (req, res) => {
+    const run = await storage.getBacktestRun(req.params.runId);
+    if (!run) return res.status(404).json({ message: "Backtest nao encontrado" });
+    const portfolio = await storage.getPortfolio(run.portfolioId);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Backtest nao encontrado" });
+    }
+    const page = parseInt(req.query.page as string) || 1;
+    const perPage = Math.min(parseInt(req.query.per_page as string) || 20, 100);
+    const result = await storage.getBacktestTradesByRun(run.id, page, perPage);
+    res.json({ trades: result.trades, total: result.total, page, perPage });
+  });
+
+  app.get("/api/v1/portfolios/:id/backtest/history", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    const runs = await storage.getBacktestRunsByPortfolio(req.params.id);
+    res.json(runs.map(r => ({
+      id: r.id,
+      status: r.status,
+      config: r.config,
+      totalReturnPct: r.totalReturnPct,
+      annualizedReturnPct: r.annualizedReturnPct,
+      sharpeRatio: r.sharpeRatio,
+      maxDrawdownPct: r.maxDrawdownPct,
+      accuracyPct: r.accuracyPct,
+      totalTrades: r.totalTrades,
+      durationSeconds: r.durationSeconds,
+      createdAt: r.createdAt,
+    })));
+  });
+
+  app.delete("/api/v1/backtest/:runId", authMiddleware, async (req, res) => {
+    const run = await storage.getBacktestRun(req.params.runId);
+    if (!run) return res.status(404).json({ message: "Backtest nao encontrado" });
+    const portfolio = await storage.getPortfolio(run.portfolioId);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Backtest nao encontrado" });
+    }
+    await storage.deleteBacktestRun(run.id);
+    res.json({ message: "Backtest removido com sucesso" });
   });
 
   async function recalcPortfolio(portfolioId: string) {

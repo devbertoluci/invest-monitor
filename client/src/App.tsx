@@ -16,6 +16,7 @@ import PortfolioDetailPage from "@/pages/portfolio-detail-page";
 import RecommendationsPage from "@/pages/recommendations-page";
 import AlertsPage from "@/pages/alerts-page";
 import SettingsPage from "@/pages/settings-page";
+import BacktestPage from "@/pages/backtest-page";
 
 function Breadcrumb() {
   const [location] = useLocation();
@@ -24,6 +25,7 @@ function Breadcrumb() {
     dashboard: "Dashboard",
     portfolios: "Carteiras",
     recommendations: "Recomendacoes",
+    backtest: "Backtest",
     alerts: "Alertas",
     settings: "Configuracoes",
   };
@@ -66,6 +68,7 @@ function AuthenticatedLayout() {
               <Route path="/portfolios" component={PortfoliosPage} />
               <Route path="/portfolios/:id" component={PortfolioDetailPage} />
               <Route path="/recommendations" component={RecommendationsPage} />
+              <Route path="/backtest" component={BacktestPage} />
               <Route path="/alerts" component={AlertsPage} />
               <Route path="/settings" component={SettingsPage} />
               <Route path="/">

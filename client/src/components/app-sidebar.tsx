@@ -3,6 +3,7 @@ import {
   LayoutDashboard,
   Briefcase,
   TrendingUp,
+  FlaskConical,
   Bell,
   Settings,
   LogOut,
@@ -30,6 +31,7 @@ const navItems = [
   { title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
   { title: "Carteiras", url: "/portfolios", icon: Briefcase },
   { title: "Recomendacoes", url: "/recommendations", icon: TrendingUp },
+  { title: "Backtest", url: "/backtest", icon: FlaskConical },
   { title: "Alertas", url: "/alerts", icon: Bell },
   { title: "Configuracoes", url: "/settings", icon: Settings },
 ];
