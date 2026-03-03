@@ -1,16 +1,418 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
+import {
+  hashPassword,
+  comparePassword,
+  generateToken,
+  authMiddleware,
+} from "./auth";
+import { generateRecommendation } from "./recommendation";
+import {
+  registerSchema,
+  loginSchema,
+  insertPortfolioSchema,
+  insertAssetSchema,
+  insertTransactionSchema,
+  insertAlertSchema,
+} from "@shared/schema";
+
+async function verifyAssetOwnership(assetId: string, userId: string): Promise<boolean> {
+  const asset = await storage.getAsset(assetId);
+  if (!asset) return false;
+  const portfolio = await storage.getPortfolio(asset.portfolioId);
+  return !!portfolio && portfolio.userId === userId;
+}
+
+async function verifyAlertOwnership(alertId: string, userId: string): Promise<boolean> {
+  const alertsList = await storage.getAlertsByUser(userId);
+  return alertsList.some((a) => a.id === alertId);
+}
 
 export async function registerRoutes(
   httpServer: Server,
-  app: Express
+  app: Express,
 ): Promise<Server> {
-  // put application routes here
-  // prefix all routes with /api
+  app.get("/api/health", (_req, res) => {
+    res.json({ status: "ok", timestamp: new Date().toISOString() });
+  });
 
-  // use storage to perform CRUD operations on the storage interface
-  // e.g. storage.insertUser(user) or storage.getUserByUsername(username)
+  app.post("/api/v1/auth/register", async (req, res) => {
+    try {
+      const data = registerSchema.parse(req.body);
+      const existing = await storage.getUserByEmail(data.email);
+      if (existing) {
+        return res.status(400).json({ message: "Email ja cadastrado" });
+      }
+      const hashedPassword = await hashPassword(data.password);
+      const user = await storage.createUser({
+        email: data.email,
+        hashedPassword,
+        name: data.name,
+        riskProfile: data.riskProfile || "MODERADO",
+      });
+      const token = generateToken(user.id);
+      res.status(201).json({
+        user: { id: user.id, email: user.email, name: user.name, riskProfile: user.riskProfile },
+        token,
+      });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Dados invalidos" });
+    }
+  });
+
+  app.post("/api/v1/auth/login", async (req, res) => {
+    try {
+      const data = loginSchema.parse(req.body);
+      const user = await storage.getUserByEmail(data.email);
+      if (!user) {
+        return res.status(401).json({ message: "Credenciais invalidas" });
+      }
+      const valid = await comparePassword(data.password, user.hashedPassword);
+      if (!valid) {
+        return res.status(401).json({ message: "Credenciais invalidas" });
+      }
+      const token = generateToken(user.id);
+      res.json({
+        user: { id: user.id, email: user.email, name: user.name, riskProfile: user.riskProfile },
+        token,
+      });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Dados invalidos" });
+    }
+  });
+
+  app.get("/api/v1/auth/me", authMiddleware, async (req, res) => {
+    const user = await storage.getUser((req as any).userId);
+    if (!user) return res.status(404).json({ message: "Usuario nao encontrado" });
+    res.json({ id: user.id, email: user.email, name: user.name, riskProfile: user.riskProfile });
+  });
+
+  app.put("/api/v1/auth/profile", authMiddleware, async (req, res) => {
+    try {
+      const userId = (req as any).userId;
+      const { name, riskProfile } = req.body;
+      const user = await storage.updateUser(userId, { name, riskProfile });
+      if (!user) return res.status(404).json({ message: "Usuario nao encontrado" });
+      res.json({ id: user.id, email: user.email, name: user.name, riskProfile: user.riskProfile });
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.post("/api/v1/portfolios", authMiddleware, async (req, res) => {
+    try {
+      const data = insertPortfolioSchema.parse(req.body);
+      const portfolio = await storage.createPortfolio((req as any).userId, data);
+      res.status(201).json(portfolio);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Dados invalidos" });
+    }
+  });
+
+  app.get("/api/v1/portfolios", authMiddleware, async (req, res) => {
+    const portfoliosList = await storage.getPortfoliosByUser((req as any).userId);
+    res.json(portfoliosList);
+  });
+
+  app.get("/api/v1/portfolios/:id", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    res.json(portfolio);
+  });
+
+  app.get("/api/v1/portfolios/:id/summary", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+    let totalInvested = 0;
+    let currentValue = 0;
+    for (const a of assetsList) {
+      totalInvested += parseFloat(a.totalInvested || "0");
+      currentValue += parseFloat(a.currentValue || "0");
+    }
+    const returnPct = totalInvested > 0 ? ((currentValue - totalInvested) / totalInvested) * 100 : 0;
+
+    res.json({
+      ...portfolio,
+      totalInvested: totalInvested.toFixed(2),
+      currentValue: currentValue.toFixed(2),
+      overallReturnPct: returnPct.toFixed(2),
+      assetsCount: assetsList.length,
+      assets: assetsList,
+    });
+  });
+
+  app.delete("/api/v1/portfolios/:id", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    await storage.deletePortfolio(req.params.id);
+    res.json({ message: "Carteira removida com sucesso" });
+  });
+
+  app.post("/api/v1/portfolios/:id/assets", authMiddleware, async (req, res) => {
+    try {
+      const portfolio = await storage.getPortfolio(req.params.id);
+      if (!portfolio || portfolio.userId !== (req as any).userId) {
+        return res.status(404).json({ message: "Carteira nao encontrada" });
+      }
+      const data = insertAssetSchema.parse(req.body);
+      const asset = await storage.addAsset(req.params.id, data);
+      await recalcPortfolio(req.params.id);
+      res.status(201).json(asset);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Dados invalidos" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/assets", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+    res.json(assetsList);
+  });
+
+  app.put("/api/v1/assets/:id", authMiddleware, async (req, res) => {
+    try {
+      const userId = (req as any).userId;
+      if (!(await verifyAssetOwnership(req.params.id, userId))) {
+        return res.status(404).json({ message: "Ativo nao encontrado" });
+      }
+      const asset = await storage.getAsset(req.params.id);
+      if (!asset) return res.status(404).json({ message: "Ativo nao encontrado" });
+      const { quantity, averagePrice } = req.body;
+      const safeUpdate: Record<string, any> = {};
+      if (quantity !== undefined) safeUpdate.quantity = quantity;
+      if (averagePrice !== undefined) safeUpdate.averagePrice = averagePrice;
+      const updated = await storage.updateAsset(req.params.id, safeUpdate);
+      if (asset.portfolioId) await recalcPortfolio(asset.portfolioId);
+      res.json(updated);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  app.delete("/api/v1/assets/:id", authMiddleware, async (req, res) => {
+    const userId = (req as any).userId;
+    if (!(await verifyAssetOwnership(req.params.id, userId))) {
+      return res.status(404).json({ message: "Ativo nao encontrado" });
+    }
+    const asset = await storage.getAsset(req.params.id);
+    if (!asset) return res.status(404).json({ message: "Ativo nao encontrado" });
+    const portfolioId = asset.portfolioId;
+    await storage.deleteAsset(req.params.id);
+    await recalcPortfolio(portfolioId);
+    res.json({ message: "Ativo removido com sucesso" });
+  });
+
+  app.post("/api/v1/assets/:id/transactions", authMiddleware, async (req, res) => {
+    try {
+      const userId = (req as any).userId;
+      if (!(await verifyAssetOwnership(req.params.id, userId))) {
+        return res.status(404).json({ message: "Ativo nao encontrado" });
+      }
+      const asset = await storage.getAsset(req.params.id);
+      if (!asset) return res.status(404).json({ message: "Ativo nao encontrado" });
+      const data = insertTransactionSchema.parse(req.body);
+      const transaction = await storage.addTransaction(req.params.id, data);
+
+      const qty = parseFloat(data.quantity as string);
+      const price = parseFloat(data.price as string);
+      const currentQty = parseFloat(asset.quantity || "0");
+      const currentAvg = parseFloat(asset.averagePrice || "0");
+
+      if (data.type === "COMPRA") {
+        const newQty = currentQty + qty;
+        const newAvg = (currentQty * currentAvg + qty * price) / newQty;
+        await storage.updateAsset(req.params.id, {
+          quantity: newQty.toString(),
+          averagePrice: newAvg.toFixed(2),
+          totalInvested: (newQty * newAvg).toFixed(2),
+          currentValue: (newQty * parseFloat(asset.currentPrice || price.toString())).toFixed(2),
+        });
+      } else {
+        const newQty = Math.max(0, currentQty - qty);
+        await storage.updateAsset(req.params.id, {
+          quantity: newQty.toString(),
+          totalInvested: (newQty * currentAvg).toFixed(2),
+          currentValue: (newQty * parseFloat(asset.currentPrice || "0")).toFixed(2),
+        });
+      }
+      if (asset.portfolioId) await recalcPortfolio(asset.portfolioId);
+      res.status(201).json(transaction);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Dados invalidos" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/recommendations", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    const user = await storage.getUser((req as any).userId);
+    const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+    const recommendations = assetsList.map((a) =>
+      generateRecommendation(a, user?.riskProfile || "MODERADO")
+    );
+    res.json(recommendations);
+  });
+
+  app.get("/api/v1/assets/:id/recommendation", authMiddleware, async (req, res) => {
+    const userId = (req as any).userId;
+    if (!(await verifyAssetOwnership(req.params.id, userId))) {
+      return res.status(404).json({ message: "Ativo nao encontrado" });
+    }
+    const asset = await storage.getAsset(req.params.id);
+    if (!asset) return res.status(404).json({ message: "Ativo nao encontrado" });
+    const user = await storage.getUser(userId);
+    const recommendation = generateRecommendation(asset, user?.riskProfile || "MODERADO");
+    res.json(recommendation);
+  });
+
+  app.post("/api/v1/portfolios/:id/analyze", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    const user = await storage.getUser((req as any).userId);
+    const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+    const recommendations = [];
+    for (const asset of assetsList) {
+      const rec = generateRecommendation(asset, user?.riskProfile || "MODERADO");
+      await storage.updateAsset(asset.id, {
+        lastRecommendation: rec.recommendation.action,
+        recommendationConfidence: rec.recommendation.confidence.toString(),
+        recommendationReasons: rec.recommendation.reasons,
+      });
+      recommendations.push(rec);
+    }
+    await storage.updatePortfolio(req.params.id, { lastAnalyzedAt: new Date() });
+    res.json({ message: "Analise concluida", recommendations });
+  });
+
+  app.get("/api/v1/portfolios/:id/risk-report", authMiddleware, async (req, res) => {
+    const portfolio = await storage.getPortfolio(req.params.id);
+    if (!portfolio || portfolio.userId !== (req as any).userId) {
+      return res.status(404).json({ message: "Carteira nao encontrada" });
+    }
+    const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+    const totalValue = assetsList.reduce((s, a) => s + parseFloat(a.currentValue || "0"), 0);
+    const byType: Record<string, number> = {};
+    for (const a of assetsList) {
+      byType[a.assetType] = (byType[a.assetType] || 0) + parseFloat(a.currentValue || "0");
+    }
+    const concentration = Object.entries(byType).map(([type, value]) => ({
+      type,
+      value,
+      percentage: totalValue > 0 ? Math.round((value / totalValue) * 10000) / 100 : 0,
+    }));
+    const avgReturn = assetsList.length > 0
+      ? assetsList.reduce((s, a) => s + parseFloat(a.returnPct || "0"), 0) / assetsList.length
+      : 0;
+    const returns = assetsList.map((a) => parseFloat(a.returnPct || "0"));
+    const variance = returns.length > 0
+      ? returns.reduce((s, r) => s + Math.pow(r - avgReturn, 2), 0) / returns.length
+      : 0;
+    const stdDev = Math.sqrt(variance);
+    const sharpeRatio = stdDev > 0 ? (avgReturn - 2) / stdDev : 0;
+
+    res.json({
+      totalValue,
+      assetsCount: assetsList.length,
+      averageReturn: Math.round(avgReturn * 100) / 100,
+      volatility: Math.round(stdDev * 100) / 100,
+      sharpeRatio: Math.round(sharpeRatio * 100) / 100,
+      concentration,
+      maxDrawdown: Math.min(...returns, 0),
+      riskLevel: stdDev > 20 ? "ALTO" : stdDev > 10 ? "MODERADO" : "BAIXO",
+    });
+  });
+
+  app.post("/api/v1/alerts", authMiddleware, async (req, res) => {
+    try {
+      const data = insertAlertSchema.parse(req.body);
+      const alert = await storage.createAlert((req as any).userId, data);
+      res.status(201).json(alert);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Dados invalidos" });
+    }
+  });
+
+  app.get("/api/v1/alerts", authMiddleware, async (req, res) => {
+    const alertsList = await storage.getAlertsByUser((req as any).userId);
+    res.json(alertsList);
+  });
+
+  app.delete("/api/v1/alerts/:id", authMiddleware, async (req, res) => {
+    const userId = (req as any).userId;
+    if (!(await verifyAlertOwnership(req.params.id, userId))) {
+      return res.status(404).json({ message: "Alerta nao encontrado" });
+    }
+    await storage.deleteAlert(req.params.id);
+    res.json({ message: "Alerta removido" });
+  });
+
+  app.get("/api/v1/dashboard", authMiddleware, async (req, res) => {
+    const userId = (req as any).userId;
+    const portfoliosList = await storage.getPortfoliosByUser(userId);
+    const alertsList = await storage.getAlertsByUser(userId);
+
+    let totalInvested = 0;
+    let currentValue = 0;
+    const allAssets: any[] = [];
+
+    for (const p of portfoliosList) {
+      const pAssets = await storage.getAssetsByPortfolio(p.id);
+      for (const a of pAssets) {
+        totalInvested += parseFloat(a.totalInvested || "0");
+        currentValue += parseFloat(a.currentValue || "0");
+        allAssets.push(a);
+      }
+    }
+
+    const sorted = [...allAssets].sort(
+      (a, b) => parseFloat(b.returnPct || "0") - parseFloat(a.returnPct || "0"),
+    );
+
+    res.json({
+      totalPortfolios: portfoliosList.length,
+      totalInvested: Math.round(totalInvested * 100) / 100,
+      currentValue: Math.round(currentValue * 100) / 100,
+      overallReturnPct:
+        totalInvested > 0
+          ? Math.round(((currentValue - totalInvested) / totalInvested) * 10000) / 100
+          : 0,
+      portfolios: portfoliosList,
+      recentAlerts: alertsList.slice(0, 5),
+      topPerformers: sorted.slice(0, 3),
+      worstPerformers: sorted.slice(-3).reverse(),
+    });
+  });
+
+  async function recalcPortfolio(portfolioId: string) {
+    const assetsList = await storage.getAssetsByPortfolio(portfolioId);
+    let totalInvested = 0;
+    let currentValue = 0;
+    for (const a of assetsList) {
+      totalInvested += parseFloat(a.totalInvested || "0");
+      currentValue += parseFloat(a.currentValue || "0");
+    }
+    const returnPct = totalInvested > 0 ? ((currentValue - totalInvested) / totalInvested) * 100 : 0;
+    await storage.updatePortfolio(portfolioId, {
+      totalInvested: totalInvested.toFixed(2),
+      currentValue: currentValue.toFixed(2),
+      overallReturnPct: returnPct.toFixed(2),
+    });
+  }
 
   return httpServer;
 }

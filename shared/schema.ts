@@ -1,18 +1,259 @@
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar } from "drizzle-orm/pg-core";
+import {
+  pgTable,
+  text,
+  varchar,
+  decimal,
+  timestamp,
+  boolean,
+  jsonb,
+  pgEnum,
+} from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
+export const riskProfileEnum = pgEnum("risk_profile", [
+  "CONSERVADOR",
+  "MODERADO",
+  "AGRESSIVO",
+]);
+
+export const assetTypeEnum = pgEnum("asset_type", [
+  "ACAO_BR",
+  "ACAO_US",
+  "FII",
+  "CRIPTO",
+  "RENDA_FIXA",
+  "ETF",
+]);
+
+export const recommendationEnum = pgEnum("recommendation", [
+  "MANTER",
+  "RETIRAR",
+  "REBALANCEAR",
+]);
+
+export const transactionTypeEnum = pgEnum("transaction_type", [
+  "COMPRA",
+  "VENDA",
+]);
+
+export const alertTypeEnum = pgEnum("alert_type", [
+  "PRICE_TARGET",
+  "STOP_LOSS",
+  "TAKE_PROFIT",
+  "RECOMMENDATION_CHANGE",
+]);
+
 export const users = pgTable("users", {
-  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  username: text("username").notNull().unique(),
-  password: text("password").notNull(),
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  email: text("email").notNull().unique(),
+  hashedPassword: text("hashed_password").notNull(),
+  name: text("name").notNull(),
+  riskProfile: riskProfileEnum("risk_profile").notNull().default("MODERADO"),
+  notificationPreferences: jsonb("notification_preferences").default({}),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
 });
 
-export const insertUserSchema = createInsertSchema(users).pick({
-  username: true,
-  password: true,
+export const portfolios = pgTable("portfolios", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  userId: varchar("user_id", { length: 36 })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  description: text("description"),
+  totalInvested: decimal("total_invested", { precision: 18, scale: 2 }).default(
+    "0",
+  ),
+  currentValue: decimal("current_value", { precision: 18, scale: 2 }).default(
+    "0",
+  ),
+  overallReturnPct: decimal("overall_return_pct", {
+    precision: 10,
+    scale: 2,
+  }).default("0"),
+  lastAnalyzedAt: timestamp("last_analyzed_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
 });
 
-export type InsertUser = z.infer<typeof insertUserSchema>;
+export const assets = pgTable("assets", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  portfolioId: varchar("portfolio_id", { length: 36 })
+    .notNull()
+    .references(() => portfolios.id, { onDelete: "cascade" }),
+  ticker: text("ticker").notNull(),
+  assetType: assetTypeEnum("asset_type").notNull(),
+  quantity: decimal("quantity", { precision: 18, scale: 8 })
+    .notNull()
+    .default("0"),
+  averagePrice: decimal("average_price", { precision: 18, scale: 2 })
+    .notNull()
+    .default("0"),
+  currentPrice: decimal("current_price", { precision: 18, scale: 2 }).default(
+    "0",
+  ),
+  totalInvested: decimal("total_invested", { precision: 18, scale: 2 }).default(
+    "0",
+  ),
+  currentValue: decimal("current_value", { precision: 18, scale: 2 }).default(
+    "0",
+  ),
+  returnPct: decimal("return_pct", { precision: 10, scale: 2 }).default("0"),
+  lastRecommendation: recommendationEnum("last_recommendation"),
+  recommendationConfidence: decimal("recommendation_confidence", {
+    precision: 5,
+    scale: 2,
+  }).default("0"),
+  recommendationReasons: jsonb("recommendation_reasons").default([]),
+  lastUpdatedAt: timestamp("last_updated_at").defaultNow(),
+});
+
+export const transactions = pgTable("transactions", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  assetId: varchar("asset_id", { length: 36 })
+    .notNull()
+    .references(() => assets.id, { onDelete: "cascade" }),
+  type: transactionTypeEnum("type").notNull(),
+  quantity: decimal("quantity", { precision: 18, scale: 8 }).notNull(),
+  price: decimal("price", { precision: 18, scale: 2 }).notNull(),
+  totalValue: decimal("total_value", { precision: 18, scale: 2 }).notNull(),
+  executedAt: timestamp("executed_at").defaultNow(),
+});
+
+export const alerts = pgTable("alerts", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  userId: varchar("user_id", { length: 36 })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  assetId: varchar("asset_id", { length: 36 })
+    .notNull()
+    .references(() => assets.id, { onDelete: "cascade" }),
+  alertType: alertTypeEnum("alert_type").notNull(),
+  condition: jsonb("condition").default({}),
+  isTriggered: boolean("is_triggered").default(false),
+  triggeredAt: timestamp("triggered_at"),
+  message: text("message").notNull(),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertUserSchema = createInsertSchema(users).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+
+export const loginSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(6),
+});
+
+export const registerSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(6),
+  name: z.string().min(2),
+  riskProfile: z.enum(["CONSERVADOR", "MODERADO", "AGRESSIVO"]).optional(),
+});
+
+export const insertPortfolioSchema = createInsertSchema(portfolios).omit({
+  id: true,
+  userId: true,
+  totalInvested: true,
+  currentValue: true,
+  overallReturnPct: true,
+  lastAnalyzedAt: true,
+  createdAt: true,
+  updatedAt: true,
+});
+
+export const insertAssetSchema = createInsertSchema(assets).omit({
+  id: true,
+  portfolioId: true,
+  currentPrice: true,
+  currentValue: true,
+  returnPct: true,
+  lastRecommendation: true,
+  recommendationConfidence: true,
+  recommendationReasons: true,
+  lastUpdatedAt: true,
+});
+
+export const insertTransactionSchema = createInsertSchema(transactions).omit({
+  id: true,
+  assetId: true,
+  executedAt: true,
+});
+
+export const insertAlertSchema = createInsertSchema(alerts).omit({
+  id: true,
+  userId: true,
+  isTriggered: true,
+  triggeredAt: true,
+  createdAt: true,
+});
+
 export type User = typeof users.$inferSelect;
+export type InsertUser = z.infer<typeof insertUserSchema>;
+export type Portfolio = typeof portfolios.$inferSelect;
+export type InsertPortfolio = z.infer<typeof insertPortfolioSchema>;
+export type Asset = typeof assets.$inferSelect;
+export type InsertAsset = z.infer<typeof insertAssetSchema>;
+export type Transaction = typeof transactions.$inferSelect;
+export type InsertTransaction = z.infer<typeof insertTransactionSchema>;
+export type Alert = typeof alerts.$inferSelect;
+export type InsertAlert = z.infer<typeof insertAlertSchema>;
+
+export type Recommendation = {
+  action: "MANTER" | "RETIRAR" | "REBALANCEAR";
+  confidence: number;
+  score: number;
+  reasons: string[];
+  risks: string[];
+  technicalScore: number;
+  fundamentalScore: number;
+  sentimentScore: number;
+};
+
+export type AssetRecommendation = {
+  asset: {
+    ticker: string;
+    name: string;
+    type: string;
+    currentPrice: number;
+    averagePrice: number;
+    returnPct: number;
+    quantity: number;
+  };
+  recommendation: Recommendation;
+  stopLoss: {
+    suggestedPrice: number;
+    distancePct: number;
+  };
+  takeProfit: {
+    suggestedPrice: number;
+    distancePct: number;
+  };
+  analyzedAt: string;
+};
+
+export type DashboardData = {
+  totalPortfolios: number;
+  totalInvested: number;
+  currentValue: number;
+  overallReturnPct: number;
+  portfolios: Portfolio[];
+  recentAlerts: Alert[];
+  topPerformers: Asset[];
+  worstPerformers: Asset[];
+};
