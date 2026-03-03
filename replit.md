@@ -21,12 +21,25 @@ Key features include:
 - **Risk Management:** Offers detailed risk reports including VaR, Monte Carlo simulations, stress tests, drawdown analysis, and a comprehensive set of risk metrics (Sharpe, Sortino, etc.).
 - **Portfolio Intelligence:** Analyzes diversification, correlation, concentration, and factor exposure, adjusting recommendations based on portfolio context.
 - **Real-time Event System:** Utilizes WebSockets for real-time price updates, recommendation changes, alert triggers, and system notifications.
+- **Market Data Service (Melhoria #6):** Resilient multi-provider data fetching with fallback chains, 3-tier in-memory cache, circuit breakers, data quality gates, and health monitoring. Frontend freshness indicators show data source quality in real-time.
 - **Alert System:** Allows users to set price targets, stop losses, and take profit alerts.
 - **Command Palette:** Global search and navigation functionality.
 - **Dark/Light Mode:** User-selectable theme.
 
+### Market Data Service Architecture
+Located in `server/market-data/`, the service provides:
+- **Providers:** Brapi (B3 stocks), CoinGecko (crypto), BCB (Brazilian macro indicators), Yahoo Finance (global fallback)
+- **Fallback Chain:** B3 → Brapi→Yahoo; Crypto → CoinGecko→Yahoo; Macro → BCB; Global → Yahoo
+- **Cache (3-tier in-memory):** L1 (30s TTL), L2 (5min TTL), Stale (24h TTL) — all in `CacheManager`
+- **Circuit Breaker:** Per-provider, 5 failures → OPEN, 60s recovery → HALF_OPEN, success → CLOSED
+- **Quality Gate:** Validates price reasonableness, required fields, freshness
+- **Health Monitor:** Periodic pings, latency tracking, success rates
+- **API Routes:** `GET /market/health`, `GET /market/quote/:ticker`, `POST /market/quotes/batch`, `GET /market/historical/:ticker`, `GET /market/macro/:indicatorId`
+- **Frontend:** PriceDisplay freshness dots (realtime/recent/delayed/stale), DataSourceBanner on Dashboard, Provider Health panel in Settings
+- **Market Simulator Integration:** Uses real prices every 60s via batch fetch, falls back to simulated random walks only when all providers fail
+
 ### System Design Choices
-The architecture separates client and server concerns, with a shared schema for Drizzle and Zod validation. The recommendation engine, backtesting module, portfolio intelligence module, and risk management module are designed as distinct, modular components within the backend, facilitating maintainability and scalability. The real-time event system uses an in-memory EventEmitter-based pub/sub bus with WebSocket integration for efficient client-server communication. Simulated market data drives real-time updates for demonstration and testing purposes.
+The architecture separates client and server concerns, with a shared schema for Drizzle and Zod validation. The recommendation engine, backtesting module, portfolio intelligence module, risk management module, and market data service are designed as distinct, modular components within the backend, facilitating maintainability and scalability. The real-time event system uses an in-memory EventEmitter-based pub/sub bus with WebSocket integration for efficient client-server communication. The market data service provides real prices from external APIs with graceful degradation through fallback chains and multi-layer caching.
 
 ## External Dependencies
 - **Frontend Framework:** React 18
@@ -39,3 +52,4 @@ The architecture separates client and server concerns, with a shared schema for 
 - **State Management:** TanStack Query v5
 - **UI Libraries:** cmdk (Command Palette), Sonner (Toasts)
 - **WebSockets:** `ws` library (for server)
+- **Market Data:** Brapi API (B3), CoinGecko API (crypto), BCB API (macro), Yahoo Finance v8 (global fallback) — no API keys required for basic functionality

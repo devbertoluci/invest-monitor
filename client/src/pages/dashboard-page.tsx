@@ -11,7 +11,8 @@ import { Sparkline } from "@/components/terminal/sparkline";
 import { DashboardSkeleton } from "@/components/terminal/skeleton-loader";
 import { EmptyState } from "@/components/terminal/empty-state";
 import { Link, useLocation } from "wouter";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Activity } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { DashboardData } from "@shared/schema";
 
 function generateSparklineData(): number[] {
@@ -39,6 +40,15 @@ export default function DashboardPage() {
       const res = await authApiRequest("GET", "/api/v1/dashboard");
       return res.json();
     },
+  });
+
+  const { data: marketHealth } = useQuery<any>({
+    queryKey: ["/api/v1/market/health"],
+    queryFn: async () => {
+      const res = await fetch("/api/v1/market/health");
+      return res.ok ? res.json() : null;
+    },
+    refetchInterval: 60000,
   });
 
   if (isLoading) return <DashboardSkeleton />;
@@ -85,6 +95,8 @@ export default function DashboardPage() {
           </div>
         </div>
       </div>
+
+      <DataSourceBanner healthData={marketHealth} />
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 py-4 border-y border-border">
         <MetricCard label="Patrimonio" value={formatCurrency(d.currentValue)} />
@@ -211,6 +223,51 @@ export default function DashboardPage() {
             </div>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+function DataSourceBanner({ healthData }: { healthData: any }) {
+  if (!healthData?.providers) return null;
+
+  const providers = Object.entries(healthData.providers) as [string, any][];
+  const healthyCount = providers.filter(([, s]) => s.health === "healthy").length;
+  const total = providers.length;
+  const allHealthy = healthyCount === total;
+
+  return (
+    <div
+      className={`flex items-center gap-2 px-3 py-2 rounded-md text-[11px] font-mono ${
+        allHealthy
+          ? "bg-emerald-500/5 text-emerald-400 border border-emerald-500/10"
+          : "bg-amber-500/5 text-amber-400 border border-amber-500/10"
+      }`}
+      data-testid="data-source-banner"
+    >
+      <Activity className="w-3.5 h-3.5 flex-shrink-0" />
+      <span>
+        {allHealthy
+          ? `Dados de mercado ao vivo — ${total} provedores ativos`
+          : `${healthyCount}/${total} provedores ativos — alguns dados podem estar em cache`
+        }
+      </span>
+      <div className="ml-auto flex items-center gap-1.5">
+        {providers.map(([key, status]) => (
+          <Tooltip key={key}>
+            <TooltipTrigger asChild>
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  status.health === "healthy" ? "bg-emerald-500" : status.health === "degraded" ? "bg-amber-500" : "bg-red-500"
+                }`}
+                data-testid={`dot-provider-${key}`}
+              />
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="text-xs">
+              {key}: {status.health} ({status.latencyMs}ms)
+            </TooltipContent>
+          </Tooltip>
+        ))}
       </div>
     </div>
   );

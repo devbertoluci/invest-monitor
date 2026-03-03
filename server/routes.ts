@@ -40,6 +40,7 @@ import {
   generateRiskScoreOnly,
   ScenarioSeverity,
 } from "./risk-management";
+import { getMarketDataService } from "./market-data";
 import { z } from "zod";
 
 const backtestConfigSchema = z.object({
@@ -863,6 +864,85 @@ export async function registerRoutes(
       overallReturnPct: returnPct.toFixed(2),
     });
   }
+
+  // ===================== MARKET DATA SERVICE =====================
+
+  app.get("/api/v1/market/health", async (_req, res) => {
+    try {
+      const service = getMarketDataService();
+      const health = await service.getHealth();
+      const cacheStats = service.getCacheStats();
+      const cbStates = service.getCircuitBreakerStates();
+      res.json({ providers: health, cache: cacheStats, circuitBreakers: cbStates });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/market/quote/:ticker", authMiddleware, async (req, res) => {
+    try {
+      const { ticker } = req.params;
+      const service = getMarketDataService();
+      const quote = await service.getQuote(ticker);
+      res.json({
+        quote,
+        meta: {
+          source: quote.source,
+          freshness: quote.freshness,
+          confidence: quote.confidence,
+          fetchedAt: quote.fetchedAt,
+        },
+      });
+    } catch (e: any) {
+      res.status(503).json({ message: e.message });
+    }
+  });
+
+  app.post("/api/v1/market/quotes/batch", authMiddleware, async (req, res) => {
+    try {
+      const { tickers } = req.body;
+      if (!Array.isArray(tickers) || !tickers.length) {
+        return res.status(400).json({ message: "tickers array required" });
+      }
+      const service = getMarketDataService();
+      const quotes = await service.getBatchQuotes(tickers);
+      const result: Record<string, any> = {};
+      for (const [ticker, q] of Object.entries(quotes)) {
+        result[ticker] = {
+          quote: q,
+          meta: { source: q.source, freshness: q.freshness, confidence: q.confidence },
+        };
+      }
+      res.json(result);
+    } catch (e: any) {
+      res.status(503).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/market/historical/:ticker", authMiddleware, async (req, res) => {
+    try {
+      const { ticker } = req.params;
+      const { start, end, interval } = req.query;
+      const startDate = (start as string) || new Date(Date.now() - 365 * 86400000).toISOString().split("T")[0];
+      const endDate = (end as string) || new Date().toISOString().split("T")[0];
+      const service = getMarketDataService();
+      const data = await service.getHistorical(ticker, startDate, endDate, (interval as string) || "1d");
+      res.json(data);
+    } catch (e: any) {
+      res.status(503).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/market/macro/:indicatorId", authMiddleware, async (req, res) => {
+    try {
+      const { indicatorId } = req.params;
+      const service = getMarketDataService();
+      const data = await service.getMacro(indicatorId);
+      res.json(data);
+    } catch (e: any) {
+      res.status(503).json({ message: e.message });
+    }
+  });
 
   return httpServer;
 }

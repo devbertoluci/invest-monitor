@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { useTheme } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { Moon, Sun } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Moon, Sun, Activity, Zap, ZapOff } from "lucide-react";
 
 const riskProfiles = [
   {
@@ -98,6 +100,8 @@ export default function SettingsPage() {
         </div>
       </section>
 
+      <ProviderHealthSection />
+
       <section className="space-y-4">
         <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Notificacoes</h2>
         <div className="rounded-lg border border-border divide-y divide-border">
@@ -118,5 +122,82 @@ export default function SettingsPage() {
         </div>
       </section>
     </div>
+  );
+}
+
+const healthColors: Record<string, string> = {
+  healthy: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
+  degraded: "bg-amber-500/20 text-amber-400 border-amber-500/30",
+  unhealthy: "bg-red-500/20 text-red-400 border-red-500/30",
+  circuit_open: "bg-red-500/20 text-red-400 border-red-500/30",
+};
+
+const healthLabels: Record<string, string> = {
+  healthy: "Saudavel",
+  degraded: "Degradado",
+  unhealthy: "Indisponivel",
+  circuit_open: "Circuit Aberto",
+};
+
+const providerNames: Record<string, string> = {
+  brapi: "Brapi (B3)",
+  coingecko: "CoinGecko (Cripto)",
+  bcb: "Banco Central",
+  yfinance: "Yahoo Finance",
+};
+
+function ProviderHealthSection() {
+  const { data: healthData, isLoading } = useQuery<any>({
+    queryKey: ["/api/v1/market/health"],
+    queryFn: async () => {
+      const res = await fetch("/api/v1/market/health");
+      if (!res.ok) throw new Error("Failed to fetch health");
+      return res.json();
+    },
+    refetchInterval: 30000,
+  });
+
+  return (
+    <section className="space-y-4" data-testid="section-provider-health">
+      <div className="flex items-center gap-2">
+        <Activity className="w-4 h-4 text-muted-foreground" />
+        <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Provedores de Dados</h2>
+      </div>
+      <div className="rounded-lg border border-border divide-y divide-border">
+        {isLoading ? (
+          <div className="p-4 text-sm text-muted-foreground">Carregando status...</div>
+        ) : healthData?.providers ? (
+          Object.entries(healthData.providers).map(([key, status]: [string, any]) => (
+            <div key={key} className="flex items-center justify-between p-4" data-testid={`provider-${key}`}>
+              <div className="flex items-center gap-3">
+                {status.health === "healthy" ? (
+                  <Zap className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <ZapOff className="w-4 h-4 text-red-400" />
+                )}
+                <div>
+                  <p className="text-sm font-medium text-foreground">{providerNames[key] || key}</p>
+                  <p className="text-[10px] font-mono text-muted-foreground">
+                    {status.latencyMs}ms | {status.successRate1h}% sucesso | CB: {status.circuitState}
+                  </p>
+                </div>
+              </div>
+              <Badge variant="outline" className={healthColors[status.health] || healthColors.unhealthy}>
+                {healthLabels[status.health] || status.health}
+              </Badge>
+            </div>
+          ))
+        ) : (
+          <div className="p-4 text-sm text-muted-foreground">Sem dados de provedores</div>
+        )}
+        {healthData?.cache && (
+          <div className="p-3 text-[10px] font-mono text-muted-foreground flex gap-4" data-testid="cache-stats">
+            <span>Cache L1: {healthData.cache.l1Size} itens</span>
+            <span>Cache L2: {healthData.cache.l2Size} itens</span>
+            <span>Stale: {healthData.cache.staleSize} itens</span>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
