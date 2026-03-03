@@ -8,6 +8,7 @@ import {
   alerts,
   backtestRuns,
   backtestTrades,
+  userRules,
   type User,
   type InsertUser,
   type Portfolio,
@@ -20,6 +21,8 @@ import {
   type InsertAlert,
   type BacktestRun,
   type BacktestTrade,
+  type UserRule,
+  type InsertUserRule,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -63,6 +66,14 @@ export interface IStorage {
   deleteBacktestRun(id: string): Promise<void>;
   createBacktestTrade(data: any): Promise<BacktestTrade>;
   getBacktestTradesByRun(runId: string, page?: number, perPage?: number): Promise<{ trades: BacktestTrade[]; total: number }>;
+
+  createUserRule(userId: string, data: InsertUserRule): Promise<UserRule>;
+  getUserRulesByUserId(userId: string): Promise<UserRule[]>;
+  getUserRule(id: string): Promise<UserRule | undefined>;
+  updateUserRule(id: string, data: Partial<UserRule>): Promise<UserRule | undefined>;
+  deleteUserRule(id: string): Promise<void>;
+  toggleUserRule(id: string): Promise<UserRule | undefined>;
+  updateRuleTrigger(id: string): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -286,6 +297,62 @@ export class DatabaseStorage implements IStorage {
     const total = allTrades.length;
     const start = (page - 1) * perPage;
     return { trades: allTrades.slice(start, start + perPage), total };
+  }
+  async createUserRule(userId: string, data: InsertUserRule): Promise<UserRule> {
+    const [rule] = await db
+      .insert(userRules)
+      .values({ ...data, userId })
+      .returning();
+    return rule;
+  }
+
+  async getUserRulesByUserId(userId: string): Promise<UserRule[]> {
+    return db
+      .select()
+      .from(userRules)
+      .where(eq(userRules.userId, userId))
+      .orderBy(asc(userRules.priority), desc(userRules.createdAt));
+  }
+
+  async getUserRule(id: string): Promise<UserRule | undefined> {
+    const [rule] = await db.select().from(userRules).where(eq(userRules.id, id));
+    return rule;
+  }
+
+  async updateUserRule(id: string, data: Partial<UserRule>): Promise<UserRule | undefined> {
+    const [rule] = await db
+      .update(userRules)
+      .set({ ...data, updatedAt: new Date() })
+      .where(eq(userRules.id, id))
+      .returning();
+    return rule;
+  }
+
+  async deleteUserRule(id: string): Promise<void> {
+    await db.delete(userRules).where(eq(userRules.id, id));
+  }
+
+  async toggleUserRule(id: string): Promise<UserRule | undefined> {
+    const existing = await this.getUserRule(id);
+    if (!existing) return undefined;
+    const [rule] = await db
+      .update(userRules)
+      .set({ isActive: !existing.isActive, updatedAt: new Date() })
+      .where(eq(userRules.id, id))
+      .returning();
+    return rule;
+  }
+
+  async updateRuleTrigger(id: string): Promise<void> {
+    const existing = await this.getUserRule(id);
+    if (!existing) return;
+    await db
+      .update(userRules)
+      .set({
+        triggerCount: (existing.triggerCount || 0) + 1,
+        lastTriggeredAt: new Date(),
+      })
+      .where(eq(userRules.id, id));
   }
 }
 

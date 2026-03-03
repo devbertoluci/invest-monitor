@@ -1,0 +1,1350 @@
+# Prompt Replit Agent — Melhoria #7: Motor de Regras Customizáveis do Usuário
+
+> Este prompt ADICIONA um motor de regras personalizáveis ao sistema existente.
+> Depende das Melhorias #1 a #6 já implementadas.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+O sistema hoje toma decisões com regras fixas definidas por nós. Mas cada investidor tem suas próprias convicções, limites e estratégias. Um investidor pode querer "nunca me diga para vender um FII que paga mais de 1% ao mês". Outro quer "se qualquer ativo cair 8% do meu preço médio, me avise imediatamente independente da análise". Outro ainda quer "ignore análise técnica para as minhas ações de dividendos".
+
+Este módulo implementa um **motor de regras flexível** onde o usuário cria condições tipo `SE → ENTÃO` usando uma interface visual simples (sem código). As regras podem **sobrescrever recomendações**, **disparar alertas customizados**, **bloquear vendas**, ou **ajustar pesos do motor de análise** para ativos específicos.
+
+---
+
+## Arquitetura
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                  Frontend (Rule Builder)                  │
+│  ┌─────────────┐  ┌──────────┐  ┌────────────────────┐  │
+│  │ SE (condição)│→ │ ENTÃO     │→ │ Preview/Simulação  │  │
+│  │ Builder      │  │ (ação)   │  │ (testa antes)      │  │
+│  └─────────────┘  └──────────┘  └────────────────────┘  │
+└─────────────────────────┬───────────────────────────────┘
+                          │ JSON Rule Definition
+                          ▼
+┌─────────────────────────────────────────────────────────┐
+│                    Rule Engine                            │
+│                                                          │
+│  ┌──────────────┐  ┌──────────────┐  ┌───────────────┐  │
+│  │ Rule Parser   │→ │ Condition    │→ │ Action         │  │
+│  │ (valida JSON) │  │ Evaluator    │  │ Executor       │  │
+│  └──────────────┘  └──────────────┘  └───────────────┘  │
+│         │                                     │          │
+│         ▼                                     ▼          │
+│  ┌──────────────┐              ┌──────────────────────┐  │
+│  │ Rule Store    │              │ Integration Layer     │  │
+│  │ (PostgreSQL)  │              │ • Recommendation Adj. │  │
+│  │               │              │ • Alert Dispatcher    │  │
+│  │               │              │ • Event Bus           │  │
+│  └──────────────┘              └──────────────────────┘  │
+└─────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── rules_engine/
+│   │   ├── __init__.py
+│   │   ├── engine.py                    # Orquestrador principal
+│   │   ├── parser.py                    # Valida e parseia definição de regra
+│   │   ├── condition_evaluator.py       # Avalia condições contra dados reais
+│   │   ├── action_executor.py           # Executa ações quando condição é verdadeira
+│   │   ├── rule_templates.py            # Templates pré-prontos para o usuário
+│   │   ├── rule_simulator.py            # Simula regra contra dados históricos
+│   │   ├── integration.py              # Integração com recommendation engine e alertas
+│   │   └── models.py                    # Dataclasses do módulo
+├── models/
+│   ├── user_rule.py                     # Modelo de banco
+├── routers/
+│   ├── rules.py                         # Endpoints da API
+```
+
+---
+
+## 1. Modelos de Dados (models.py)
+
+```python
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Optional
+from uuid import UUID
+
+
+# ══════════════════════════════════════════
+# Condições
+# ══════════════════════════════════════════
+
+class ConditionField(str, Enum):
+    """Campos disponíveis para condições."""
+    # Preço
+    CURRENT_PRICE = "current_price"
+    AVERAGE_PRICE = "average_price"
+    RETURN_PCT = "return_pct"
+    PRICE_CHANGE_1D_PCT = "price_change_1d_pct"
+    PRICE_CHANGE_7D_PCT = "price_change_7d_pct"
+    PRICE_CHANGE_30D_PCT = "price_change_30d_pct"
+
+    # Fundamentalista
+    DIVIDEND_YIELD = "dividend_yield"
+    DIVIDEND_YIELD_MONTHLY = "dividend_yield_monthly"
+    PE_RATIO = "pe_ratio"
+    PVP_RATIO = "pvp_ratio"
+    ROE = "roe"
+    DEBT_TO_EQUITY = "debt_to_equity"
+    REVENUE_GROWTH = "revenue_growth"
+
+    # Técnico
+    RSI_14 = "rsi_14"
+    MACD_SIGNAL = "macd_signal"
+    PRICE_VS_MM20 = "price_vs_mm20_pct"
+    PRICE_VS_MM200 = "price_vs_mm200_pct"
+    VOLATILITY_30D = "volatility_30d"
+
+    # FII Específico
+    VACANCIA = "vacancia_pct"
+    DY_VS_SELIC_SPREAD = "dy_vs_selic_spread"
+
+    # Portfólio
+    ASSET_WEIGHT_PCT = "asset_weight_pct"
+    SECTOR_WEIGHT_PCT = "sector_weight_pct"
+    PORTFOLIO_RETURN_PCT = "portfolio_return_pct"
+
+    # Recomendação do sistema
+    SYSTEM_RECOMMENDATION = "system_recommendation"
+    SYSTEM_SCORE = "system_score"
+    SYSTEM_CONFIDENCE = "system_confidence"
+
+    # Meta
+    ASSET_TYPE = "asset_type"
+    ASSET_SECTOR = "asset_sector"
+    HOLDING_DAYS = "holding_days"
+
+
+class ConditionOperator(str, Enum):
+    """Operadores de comparação."""
+    GREATER_THAN = ">"
+    GREATER_EQUAL = ">="
+    LESS_THAN = "<"
+    LESS_EQUAL = "<="
+    EQUAL = "=="
+    NOT_EQUAL = "!="
+    BETWEEN = "between"
+    NOT_BETWEEN = "not_between"
+    IN = "in"
+    NOT_IN = "not_in"
+    CONTAINS = "contains"
+
+
+class LogicOperator(str, Enum):
+    """Operadores lógicos para combinar condições."""
+    AND = "AND"
+    OR = "OR"
+
+
+# ══════════════════════════════════════════
+# Ações
+# ══════════════════════════════════════════
+
+class ActionType(str, Enum):
+    """Tipos de ação que uma regra pode executar."""
+    # Sobrescrever recomendação
+    OVERRIDE_RECOMMENDATION = "override_recommendation"
+    # Forçar "MANTER", "RETIRAR" ou "REBALANCEAR"
+
+    # Bloquear ação
+    BLOCK_SELL = "block_sell"
+    # Impede que o sistema recomende RETIRAR para este ativo
+
+    BLOCK_BUY = "block_buy"
+    # Impede sugestão de aumentar posição
+
+    # Ajustar score
+    ADJUST_SCORE = "adjust_score"
+    # Soma/subtrai pontos do score final
+
+    # Ajustar pesos do motor
+    ADJUST_PILLAR_WEIGHT = "adjust_pillar_weight"
+    # Muda o peso de um pilar (técnico, fundamental, etc.)
+
+    # Alertas
+    SEND_ALERT = "send_alert"
+    # Dispara alerta customizado
+
+    SEND_URGENT_ALERT = "send_urgent_alert"
+    # Alerta com prioridade CRITICAL
+
+    # Anotação
+    ADD_NOTE = "add_note"
+    # Adiciona nota visível na recomendação
+
+    # Tagging
+    TAG_ASSET = "tag_asset"
+    # Adiciona tag visual ao ativo ("favorito", "monitorar", "proibido")
+
+
+class RulePriority(int, Enum):
+    """Prioridade de execução (menor número = executa primeiro)."""
+    CRITICAL = 1      # Circuit breakers do usuário
+    HIGH = 2           # Overrides de recomendação
+    MEDIUM = 3         # Ajustes de score
+    LOW = 4            # Alertas e notas
+    INFORMATIONAL = 5  # Tags e anotações
+
+
+class RuleScope(str, Enum):
+    """A quem a regra se aplica."""
+    SPECIFIC_ASSET = "specific_asset"     # Um ticker específico
+    ASSET_TYPE = "asset_type"             # Todos de um tipo (FII, ACAO_BR, etc.)
+    SECTOR = "sector"                     # Todos de um setor
+    ALL_ASSETS = "all_assets"             # Todos os ativos da carteira
+    PORTFOLIO = "portfolio"               # Regra sobre o portfólio como um todo
+
+
+# ══════════════════════════════════════════
+# Estrutura da Regra
+# ══════════════════════════════════════════
+
+@dataclass
+class Condition:
+    """Uma condição individual."""
+    field: ConditionField
+    operator: ConditionOperator
+    value: Any
+    # Valor pode ser: número, string, lista (para "in"), tupla (para "between")
+
+    def to_dict(self) -> dict:
+        return {
+            "field": self.field.value,
+            "operator": self.operator.value,
+            "value": self.value,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Condition":
+        return cls(
+            field=ConditionField(d["field"]),
+            operator=ConditionOperator(d["operator"]),
+            value=d["value"],
+        )
+
+
+@dataclass
+class ConditionGroup:
+    """Grupo de condições combinadas com AND/OR."""
+    logic: LogicOperator
+    conditions: list[Condition]
+
+    def to_dict(self) -> dict:
+        return {
+            "logic": self.logic.value,
+            "conditions": [c.to_dict() for c in self.conditions],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ConditionGroup":
+        return cls(
+            logic=LogicOperator(d["logic"]),
+            conditions=[Condition.from_dict(c) for c in d["conditions"]],
+        )
+
+
+@dataclass
+class Action:
+    """Uma ação a ser executada."""
+    type: ActionType
+    params: dict = field(default_factory=dict)
+    # Params variam por tipo:
+    # OVERRIDE_RECOMMENDATION: {"recommendation": "MANTER"}
+    # ADJUST_SCORE: {"delta": +10} ou {"delta": -15}
+    # ADJUST_PILLAR_WEIGHT: {"pillar": "technical", "new_weight": 0.10}
+    # SEND_ALERT: {"message": "DY abaixo do limite!", "channels": ["email", "telegram"]}
+    # ADD_NOTE: {"note": "Ativo protegido por regra do usuário"}
+    # TAG_ASSET: {"tag": "favorito", "color": "#C8FF73"}
+    # BLOCK_SELL: {}
+    # BLOCK_BUY: {}
+
+    def to_dict(self) -> dict:
+        return {"type": self.type.value, "params": self.params}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Action":
+        return cls(type=ActionType(d["type"]), params=d.get("params", {}))
+
+
+@dataclass
+class RuleDefinition:
+    """Definição completa de uma regra do usuário."""
+    rule_id: Optional[str] = None
+    user_id: Optional[str] = None
+    name: str = ""
+    description: str = ""
+    is_active: bool = True
+    priority: RulePriority = RulePriority.MEDIUM
+    scope: RuleScope = RuleScope.ALL_ASSETS
+
+    # Filtro de escopo
+    scope_filter: dict = field(default_factory=dict)
+    # {"ticker": "PETR4.SA"} para SPECIFIC_ASSET
+    # {"asset_type": "FII"} para ASSET_TYPE
+    # {"sector": "Petróleo e Gás"} para SECTOR
+    # {} para ALL_ASSETS
+
+    # Condições (SE)
+    condition_group: Optional[ConditionGroup] = None
+
+    # Ações (ENTÃO) — pode ter múltiplas
+    actions: list[Action] = field(default_factory=list)
+
+    # Metadados
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    last_triggered_at: Optional[str] = None
+    trigger_count: int = 0
+    template_id: Optional[str] = None  # Se criada a partir de template
+
+    def to_dict(self) -> dict:
+        return {
+            "rule_id": self.rule_id,
+            "name": self.name,
+            "description": self.description,
+            "is_active": self.is_active,
+            "priority": self.priority.value,
+            "scope": self.scope.value,
+            "scope_filter": self.scope_filter,
+            "condition_group": self.condition_group.to_dict() if self.condition_group else None,
+            "actions": [a.to_dict() for a in self.actions],
+            "trigger_count": self.trigger_count,
+            "last_triggered_at": self.last_triggered_at,
+        }
+
+
+@dataclass
+class RuleEvaluationResult:
+    """Resultado da avaliação de uma regra para um ativo."""
+    rule_id: str
+    rule_name: str
+    triggered: bool
+    actions_executed: list[dict]
+    condition_details: list[dict]
+    # [{"field": "dividend_yield", "operator": ">", "value": 10,
+    #   "actual_value": 12.3, "passed": True}]
+    asset_ticker: Optional[str] = None
+
+
+@dataclass
+class RuleSimulationResult:
+    """Resultado de uma simulação de regra contra dados históricos."""
+    rule: RuleDefinition
+    total_evaluations: int
+    times_triggered: int
+    trigger_rate_pct: float
+    sample_triggers: list[dict]
+    # [{"date": "2025-01-15", "ticker": "PETR4", "actual_values": {...}}]
+    impact_summary: str
+    # "Esta regra teria sido ativada 23 vezes nos últimos 90 dias,
+    #  afetando principalmente PETR4 e VALE3."
+```
+
+---
+
+## 2. Templates de Regras Pré-Prontas (rule_templates.py)
+
+Templates que o usuário pode aplicar com 1 clique e customizar depois.
+
+```python
+RULE_TEMPLATES: list[dict] = [
+    # ── Proteção ──
+    {
+        "template_id": "stop_loss_custom",
+        "name": "Stop Loss Personalizado",
+        "description": "Alerta imediato quando um ativo cair X% do seu preço médio.",
+        "category": "protection",
+        "icon": "shield",
+        "default_config": {
+            "scope": "all_assets",
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "return_pct", "operator": "<=", "value": -10},
+                ],
+            },
+            "actions": [
+                {"type": "send_urgent_alert", "params": {
+                    "message": "Stop loss atingido: {ticker} caiu {return_pct}% do preço médio.",
+                    "channels": ["email", "telegram"],
+                }},
+                {"type": "override_recommendation", "params": {"recommendation": "RETIRAR"}},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "return_pct", "label": "Queda máxima (%)", "type": "number", "default": -10, "min": -50, "max": -1},
+        ],
+    },
+    {
+        "template_id": "take_profit_custom",
+        "name": "Take Profit Personalizado",
+        "description": "Sugere realização de lucro quando um ativo subir X% do preço médio.",
+        "category": "protection",
+        "icon": "trending-up",
+        "default_config": {
+            "scope": "all_assets",
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "return_pct", "operator": ">=", "value": 30},
+                ],
+            },
+            "actions": [
+                {"type": "send_alert", "params": {
+                    "message": "Take profit: {ticker} subiu {return_pct}%. Considere realizar lucro.",
+                }},
+                {"type": "override_recommendation", "params": {"recommendation": "REBALANCEAR"}},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "return_pct", "label": "Ganho para realizar (%)", "type": "number", "default": 30, "min": 5, "max": 200},
+        ],
+    },
+
+    # ── FIIs ──
+    {
+        "template_id": "fii_dy_protection",
+        "name": "Proteção de Dividendo FII",
+        "description": "Nunca venda um FII que pague mais de X% ao mês de dividendo.",
+        "category": "fii",
+        "icon": "home",
+        "default_config": {
+            "scope": "asset_type",
+            "scope_filter": {"asset_type": "FII"},
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "dividend_yield_monthly", "operator": ">=", "value": 0.80},
+                    {"field": "system_recommendation", "operator": "==", "value": "RETIRAR"},
+                ],
+            },
+            "actions": [
+                {"type": "block_sell", "params": {}},
+                {"type": "add_note", "params": {
+                    "note": "Venda bloqueada por regra: DY mensal de {dividend_yield_monthly}% acima do limite protegido.",
+                }},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "dividend_yield_monthly", "label": "DY mensal mínimo para proteger (%)", "type": "number", "default": 0.80, "min": 0.3, "max": 2.0, "step": 0.05},
+        ],
+    },
+    {
+        "template_id": "fii_vacancia_alert",
+        "name": "Alerta de Vacância FII",
+        "description": "Alerta quando a vacância de um FII ultrapassar X%.",
+        "category": "fii",
+        "icon": "alert-triangle",
+        "default_config": {
+            "scope": "asset_type",
+            "scope_filter": {"asset_type": "FII"},
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "vacancia_pct", "operator": ">=", "value": 15},
+                ],
+            },
+            "actions": [
+                {"type": "send_alert", "params": {
+                    "message": "Vacância de {ticker} atingiu {vacancia_pct}%. Monitore de perto.",
+                }},
+                {"type": "adjust_score", "params": {"delta": -10}},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "vacancia_pct", "label": "Vacância limite (%)", "type": "number", "default": 15, "min": 5, "max": 50},
+        ],
+    },
+
+    # ── Dividendos ──
+    {
+        "template_id": "dividend_stock_ignore_technical",
+        "name": "Foco em Dividendos (Ignorar Técnica)",
+        "description": "Para ações de dividendos, reduz o peso da análise técnica e aumenta o peso fundamentalista.",
+        "category": "strategy",
+        "icon": "bar-chart",
+        "default_config": {
+            "scope": "all_assets",
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "dividend_yield", "operator": ">=", "value": 6},
+                ],
+            },
+            "actions": [
+                {"type": "adjust_pillar_weight", "params": {
+                    "pillar": "technical", "new_weight": 0.10,
+                }},
+                {"type": "adjust_pillar_weight", "params": {
+                    "pillar": "fundamental", "new_weight": 0.55,
+                }},
+                {"type": "add_note", "params": {
+                    "note": "Pesos ajustados por regra de dividendos: técnica reduzida, fundamentalista ampliada.",
+                }},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "dividend_yield", "label": "DY mínimo para aplicar regra (%)", "type": "number", "default": 6, "min": 2, "max": 20},
+        ],
+    },
+
+    # ── Concentração ──
+    {
+        "template_id": "max_asset_weight",
+        "name": "Limite de Peso por Ativo",
+        "description": "Alerta quando qualquer ativo ultrapassar X% da carteira.",
+        "category": "portfolio",
+        "icon": "pie-chart",
+        "default_config": {
+            "scope": "all_assets",
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "asset_weight_pct", "operator": ">=", "value": 25},
+                ],
+            },
+            "actions": [
+                {"type": "send_alert", "params": {
+                    "message": "{ticker} atingiu {asset_weight_pct}% da carteira. Considere rebalancear.",
+                }},
+                {"type": "override_recommendation", "params": {"recommendation": "REBALANCEAR"}},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "asset_weight_pct", "label": "Peso máximo por ativo (%)", "type": "number", "default": 25, "min": 5, "max": 50},
+        ],
+    },
+
+    # ── Técnicos ──
+    {
+        "template_id": "rsi_oversold_alert",
+        "name": "Alerta RSI Sobrevendido",
+        "description": "Alerta quando o RSI de um ativo ficar abaixo de X (possível oportunidade de compra).",
+        "category": "technical",
+        "icon": "activity",
+        "default_config": {
+            "scope": "all_assets",
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "rsi_14", "operator": "<=", "value": 30},
+                ],
+            },
+            "actions": [
+                {"type": "send_alert", "params": {
+                    "message": "{ticker} com RSI em {rsi_14} — possível ponto de entrada.",
+                }},
+                {"type": "tag_asset", "params": {"tag": "oportunidade", "color": "#C8FF73"}},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "rsi_14", "label": "RSI mínimo", "type": "number", "default": 30, "min": 10, "max": 50},
+        ],
+    },
+
+    # ── Tempo ──
+    {
+        "template_id": "long_hold_negative",
+        "name": "Revisar Posição Negativa Prolongada",
+        "description": "Alerta quando mantiver um ativo no prejuízo por mais de X dias.",
+        "category": "protection",
+        "icon": "clock",
+        "default_config": {
+            "scope": "all_assets",
+            "condition_group": {
+                "logic": "AND",
+                "conditions": [
+                    {"field": "return_pct", "operator": "<", "value": 0},
+                    {"field": "holding_days", "operator": ">=", "value": 180},
+                ],
+            },
+            "actions": [
+                {"type": "send_alert", "params": {
+                    "message": "{ticker} está no prejuízo há {holding_days} dias ({return_pct}%). Avalie se a tese original ainda faz sentido.",
+                }},
+                {"type": "adjust_score", "params": {"delta": -8}},
+            ],
+        },
+        "customizable_fields": [
+            {"field": "holding_days", "label": "Dias no prejuízo", "type": "number", "default": 180, "min": 30, "max": 730},
+        ],
+    },
+]
+
+
+class RuleTemplateService:
+    """Gerencia templates de regras."""
+
+    def list_templates(self, category: Optional[str] = None) -> list[dict]:
+        if category:
+            return [t for t in RULE_TEMPLATES if t["category"] == category]
+        return RULE_TEMPLATES
+
+    def get_template(self, template_id: str) -> Optional[dict]:
+        for t in RULE_TEMPLATES:
+            if t["template_id"] == template_id:
+                return t
+        return None
+
+    def create_rule_from_template(
+        self,
+        template_id: str,
+        user_id: str,
+        customizations: dict,
+    ) -> RuleDefinition:
+        """
+        Cria uma regra a partir de um template com as customizações do usuário.
+        customizations: {"return_pct": -12, "dividend_yield_monthly": 0.90}
+        """
+        template = self.get_template(template_id)
+        if not template:
+            raise ValueError(f"Template {template_id} não encontrado")
+
+        config = template["default_config"].copy()
+
+        # Aplica customizações nas condições
+        if config.get("condition_group"):
+            for condition in config["condition_group"]["conditions"]:
+                field_name = condition["field"]
+                if field_name in customizations:
+                    condition["value"] = customizations[field_name]
+
+        # Aplica customizações nos placeholders das mensagens de ação
+        for action in config.get("actions", []):
+            if "message" in action.get("params", {}):
+                for key, val in customizations.items():
+                    action["params"]["message"] = action["params"]["message"].replace(
+                        f"{{{key}}}", str(val)
+                    )
+
+        return RuleDefinition(
+            user_id=user_id,
+            name=template["name"],
+            description=template["description"],
+            is_active=True,
+            priority=RulePriority.MEDIUM,
+            scope=RuleScope(config.get("scope", "all_assets")),
+            scope_filter=config.get("scope_filter", {}),
+            condition_group=ConditionGroup.from_dict(config["condition_group"]),
+            actions=[Action.from_dict(a) for a in config["actions"]],
+            template_id=template_id,
+        )
+```
+
+---
+
+## 3. Condition Evaluator (condition_evaluator.py)
+
+```python
+class ConditionEvaluator:
+    """
+    Avalia condições contra dados reais de um ativo.
+    Resolve cada ConditionField para o valor atual e aplica o operador.
+    """
+
+    async def evaluate_group(
+        self,
+        group: ConditionGroup,
+        context: dict,
+    ) -> tuple[bool, list[dict]]:
+        """
+        Avalia um grupo de condições.
+        Retorna (resultado_bool, detalhes_por_condição).
+        """
+        results = []
+        for condition in group.conditions:
+            actual_value = self._resolve_field(condition.field, context)
+            passed = self._apply_operator(
+                actual_value, condition.operator, condition.value
+            )
+            results.append({
+                "field": condition.field.value,
+                "operator": condition.operator.value,
+                "expected_value": condition.value,
+                "actual_value": actual_value,
+                "passed": passed,
+            })
+
+        if group.logic == LogicOperator.AND:
+            final = all(r["passed"] for r in results)
+        else:  # OR
+            final = any(r["passed"] for r in results)
+
+        return final, results
+
+    def _resolve_field(self, field: ConditionField, context: dict) -> Any:
+        """
+        Resolve o valor atual de um campo a partir do contexto.
+
+        O context contém:
+        - asset: dados do ativo (preço, retorno, tipo, setor, etc.)
+        - market_data: dados técnicos (RSI, MACD, MMs, etc.)
+        - fundamental: dados fundamentalistas (P/L, DY, etc.)
+        - portfolio: dados do portfólio (peso do ativo, retorno total, etc.)
+        - recommendation: recomendação atual do sistema
+        """
+        field_map = {
+            # Preço
+            ConditionField.CURRENT_PRICE: lambda c: c.get("asset", {}).get("current_price", 0),
+            ConditionField.AVERAGE_PRICE: lambda c: c.get("asset", {}).get("average_price", 0),
+            ConditionField.RETURN_PCT: lambda c: c.get("asset", {}).get("return_pct", 0),
+            ConditionField.PRICE_CHANGE_1D_PCT: lambda c: c.get("market_data", {}).get("change_1d_pct", 0),
+            ConditionField.PRICE_CHANGE_7D_PCT: lambda c: c.get("market_data", {}).get("change_7d_pct", 0),
+            ConditionField.PRICE_CHANGE_30D_PCT: lambda c: c.get("market_data", {}).get("change_30d_pct", 0),
+
+            # Fundamental
+            ConditionField.DIVIDEND_YIELD: lambda c: c.get("fundamental", {}).get("dividend_yield", 0),
+            ConditionField.DIVIDEND_YIELD_MONTHLY: lambda c: c.get("fundamental", {}).get("dividend_yield_monthly", 0),
+            ConditionField.PE_RATIO: lambda c: c.get("fundamental", {}).get("pe_ratio", 0),
+            ConditionField.PVP_RATIO: lambda c: c.get("fundamental", {}).get("pvp_ratio", 0),
+            ConditionField.ROE: lambda c: c.get("fundamental", {}).get("roe", 0),
+            ConditionField.DEBT_TO_EQUITY: lambda c: c.get("fundamental", {}).get("debt_to_equity", 0),
+            ConditionField.REVENUE_GROWTH: lambda c: c.get("fundamental", {}).get("revenue_growth", 0),
+
+            # Técnico
+            ConditionField.RSI_14: lambda c: c.get("market_data", {}).get("rsi_14", 50),
+            ConditionField.MACD_SIGNAL: lambda c: c.get("market_data", {}).get("macd_signal", "neutral"),
+            ConditionField.PRICE_VS_MM20: lambda c: c.get("market_data", {}).get("price_vs_mm20_pct", 0),
+            ConditionField.PRICE_VS_MM200: lambda c: c.get("market_data", {}).get("price_vs_mm200_pct", 0),
+            ConditionField.VOLATILITY_30D: lambda c: c.get("market_data", {}).get("volatility_30d", 0),
+
+            # FII
+            ConditionField.VACANCIA: lambda c: c.get("fundamental", {}).get("vacancia_pct", 0),
+            ConditionField.DY_VS_SELIC_SPREAD: lambda c: c.get("fundamental", {}).get("dy_vs_selic_spread", 0),
+
+            # Portfólio
+            ConditionField.ASSET_WEIGHT_PCT: lambda c: c.get("portfolio", {}).get("asset_weight_pct", 0),
+            ConditionField.SECTOR_WEIGHT_PCT: lambda c: c.get("portfolio", {}).get("sector_weight_pct", 0),
+            ConditionField.PORTFOLIO_RETURN_PCT: lambda c: c.get("portfolio", {}).get("total_return_pct", 0),
+
+            # Recomendação
+            ConditionField.SYSTEM_RECOMMENDATION: lambda c: c.get("recommendation", {}).get("action", ""),
+            ConditionField.SYSTEM_SCORE: lambda c: c.get("recommendation", {}).get("score", 50),
+            ConditionField.SYSTEM_CONFIDENCE: lambda c: c.get("recommendation", {}).get("confidence", 0),
+
+            # Meta
+            ConditionField.ASSET_TYPE: lambda c: c.get("asset", {}).get("asset_type", ""),
+            ConditionField.ASSET_SECTOR: lambda c: c.get("asset", {}).get("sector", ""),
+            ConditionField.HOLDING_DAYS: lambda c: c.get("asset", {}).get("holding_days", 0),
+        }
+
+        resolver = field_map.get(field)
+        return resolver(context) if resolver else None
+
+    def _apply_operator(self, actual: Any, operator: ConditionOperator, expected: Any) -> bool:
+        """Aplica o operador de comparação."""
+        if actual is None:
+            return False
+
+        try:
+            if operator == ConditionOperator.GREATER_THAN:
+                return float(actual) > float(expected)
+            elif operator == ConditionOperator.GREATER_EQUAL:
+                return float(actual) >= float(expected)
+            elif operator == ConditionOperator.LESS_THAN:
+                return float(actual) < float(expected)
+            elif operator == ConditionOperator.LESS_EQUAL:
+                return float(actual) <= float(expected)
+            elif operator == ConditionOperator.EQUAL:
+                return str(actual) == str(expected)
+            elif operator == ConditionOperator.NOT_EQUAL:
+                return str(actual) != str(expected)
+            elif operator == ConditionOperator.BETWEEN:
+                low, high = expected
+                return float(low) <= float(actual) <= float(high)
+            elif operator == ConditionOperator.NOT_BETWEEN:
+                low, high = expected
+                return not (float(low) <= float(actual) <= float(high))
+            elif operator == ConditionOperator.IN:
+                return actual in expected
+            elif operator == ConditionOperator.NOT_IN:
+                return actual not in expected
+            elif operator == ConditionOperator.CONTAINS:
+                return str(expected).lower() in str(actual).lower()
+        except (ValueError, TypeError):
+            return False
+
+        return False
+```
+
+---
+
+## 4. Action Executor (action_executor.py)
+
+```python
+class ActionExecutor:
+    """
+    Executa as ações definidas na regra.
+    Cada ação modifica o resultado da recomendação ou dispara side-effects.
+    """
+
+    def __init__(self, event_bus, notification_service):
+        self.event_bus = event_bus
+        self.notification_service = notification_service
+
+    async def execute(
+        self,
+        action: Action,
+        context: dict,
+        rule: RuleDefinition,
+    ) -> dict:
+        """
+        Executa uma ação e retorna o resultado.
+        Retorno: {"action": "...", "applied": True/False, "details": {...}}
+        """
+        executors = {
+            ActionType.OVERRIDE_RECOMMENDATION: self._execute_override,
+            ActionType.BLOCK_SELL: self._execute_block_sell,
+            ActionType.BLOCK_BUY: self._execute_block_buy,
+            ActionType.ADJUST_SCORE: self._execute_adjust_score,
+            ActionType.ADJUST_PILLAR_WEIGHT: self._execute_adjust_weight,
+            ActionType.SEND_ALERT: self._execute_send_alert,
+            ActionType.SEND_URGENT_ALERT: self._execute_send_urgent_alert,
+            ActionType.ADD_NOTE: self._execute_add_note,
+            ActionType.TAG_ASSET: self._execute_tag_asset,
+        }
+
+        executor = executors.get(action.type)
+        if not executor:
+            return {"action": action.type.value, "applied": False, "error": "Tipo desconhecido"}
+
+        return await executor(action.params, context, rule)
+
+    async def _execute_override(self, params, context, rule) -> dict:
+        """Sobrescreve a recomendação do sistema."""
+        new_rec = params.get("recommendation", "MANTER")
+        context["recommendation_override"] = {
+            "action": new_rec,
+            "source": f"Regra: {rule.name}",
+            "rule_id": rule.rule_id,
+        }
+        return {
+            "action": "override_recommendation",
+            "applied": True,
+            "details": {"new_recommendation": new_rec, "rule_name": rule.name},
+        }
+
+    async def _execute_block_sell(self, params, context, rule) -> dict:
+        """Impede que a recomendação seja RETIRAR."""
+        current_rec = context.get("recommendation", {}).get("action", "")
+        if current_rec == "RETIRAR":
+            context["recommendation_override"] = {
+                "action": "MANTER",
+                "source": f"Venda bloqueada por regra: {rule.name}",
+                "rule_id": rule.rule_id,
+            }
+            return {
+                "action": "block_sell",
+                "applied": True,
+                "details": {"original": "RETIRAR", "forced": "MANTER", "rule_name": rule.name},
+            }
+        return {"action": "block_sell", "applied": False, "details": {"reason": "Recomendação não era RETIRAR"}}
+
+    async def _execute_block_buy(self, params, context, rule) -> dict:
+        """Marca que não deve sugerir compra."""
+        context["block_buy"] = True
+        return {"action": "block_buy", "applied": True, "details": {"rule_name": rule.name}}
+
+    async def _execute_adjust_score(self, params, context, rule) -> dict:
+        """Soma/subtrai pontos do score."""
+        delta = params.get("delta", 0)
+        current_score = context.get("recommendation", {}).get("score", 50)
+        new_score = max(0, min(100, current_score + delta))
+        context["score_adjustment"] = {
+            "delta": delta,
+            "new_score": new_score,
+            "source": rule.name,
+        }
+        return {
+            "action": "adjust_score",
+            "applied": True,
+            "details": {"delta": delta, "old_score": current_score, "new_score": new_score},
+        }
+
+    async def _execute_adjust_weight(self, params, context, rule) -> dict:
+        """Ajusta peso de um pilar de análise."""
+        pillar = params.get("pillar", "")
+        new_weight = params.get("new_weight", 0)
+        if "weight_overrides" not in context:
+            context["weight_overrides"] = {}
+        context["weight_overrides"][pillar] = new_weight
+        return {
+            "action": "adjust_pillar_weight",
+            "applied": True,
+            "details": {"pillar": pillar, "new_weight": new_weight},
+        }
+
+    async def _execute_send_alert(self, params, context, rule) -> dict:
+        """Dispara alerta customizado."""
+        message = self._interpolate_message(params.get("message", ""), context)
+        channels = params.get("channels", ["email"])
+
+        await self.event_bus.publish(Event(
+            event_type=EventType.ALERT_TRIGGERED,
+            priority=EventPriority.MEDIUM,
+            scope=EventScope.USER,
+            user_id=context.get("user_id"),
+            source="rules_engine",
+            data={
+                "rule_id": rule.rule_id,
+                "rule_name": rule.name,
+                "message": message,
+                "ticker": context.get("asset", {}).get("ticker", ""),
+                "channels": channels,
+            },
+        ))
+        return {"action": "send_alert", "applied": True, "details": {"message": message}}
+
+    async def _execute_send_urgent_alert(self, params, context, rule) -> dict:
+        """Dispara alerta urgente (CRITICAL)."""
+        message = self._interpolate_message(params.get("message", ""), context)
+        channels = params.get("channels", ["email", "telegram"])
+
+        await self.event_bus.publish(Event(
+            event_type=EventType.ALERT_TRIGGERED,
+            priority=EventPriority.CRITICAL,
+            scope=EventScope.USER,
+            user_id=context.get("user_id"),
+            source="rules_engine",
+            data={
+                "rule_id": rule.rule_id,
+                "rule_name": rule.name,
+                "message": message,
+                "ticker": context.get("asset", {}).get("ticker", ""),
+                "channels": channels,
+                "urgent": True,
+            },
+        ))
+        return {"action": "send_urgent_alert", "applied": True, "details": {"message": message}}
+
+    async def _execute_add_note(self, params, context, rule) -> dict:
+        """Adiciona nota à recomendação."""
+        note = self._interpolate_message(params.get("note", ""), context)
+        if "notes" not in context:
+            context["notes"] = []
+        context["notes"].append({"source": rule.name, "text": note})
+        return {"action": "add_note", "applied": True, "details": {"note": note}}
+
+    async def _execute_tag_asset(self, params, context, rule) -> dict:
+        """Adiciona tag visual ao ativo."""
+        tag = params.get("tag", "")
+        color = params.get("color", "#71717A")
+        if "tags" not in context:
+            context["tags"] = []
+        context["tags"].append({"tag": tag, "color": color, "source": rule.name})
+        return {"action": "tag_asset", "applied": True, "details": {"tag": tag, "color": color}}
+
+    def _interpolate_message(self, template: str, context: dict) -> str:
+        """Substitui {placeholders} por valores reais."""
+        asset = context.get("asset", {})
+        market = context.get("market_data", {})
+        fund = context.get("fundamental", {})
+        portfolio = context.get("portfolio", {})
+
+        replacements = {
+            "ticker": asset.get("ticker", ""),
+            "name": asset.get("name", ""),
+            "current_price": f"{asset.get('current_price', 0):.2f}",
+            "return_pct": f"{asset.get('return_pct', 0):.1f}",
+            "dividend_yield": f"{fund.get('dividend_yield', 0):.1f}",
+            "dividend_yield_monthly": f"{fund.get('dividend_yield_monthly', 0):.2f}",
+            "rsi_14": f"{market.get('rsi_14', 0):.0f}",
+            "asset_weight_pct": f"{portfolio.get('asset_weight_pct', 0):.0f}",
+            "vacancia_pct": f"{fund.get('vacancia_pct', 0):.0f}",
+            "holding_days": str(asset.get("holding_days", 0)),
+        }
+
+        result = template
+        for key, value in replacements.items():
+            result = result.replace(f"{{{key}}}", value)
+        return result
+```
+
+---
+
+## 5. Rule Engine — Orquestrador (engine.py)
+
+```python
+class RulesEngine:
+    """
+    Ponto de entrada do motor de regras.
+    Executa todas as regras ativas do usuário para um ativo,
+    ordenadas por prioridade.
+    """
+
+    def __init__(self, evaluator, executor, db):
+        self.evaluator = evaluator
+        self.executor = executor
+        self.db = db
+
+    async def evaluate_for_asset(
+        self,
+        user_id: str,
+        asset_context: dict,
+    ) -> list[RuleEvaluationResult]:
+        """
+        Avalia todas as regras ativas do usuário para um ativo.
+        Retorna lista de resultados (triggered ou não).
+
+        Fluxo:
+        1. Busca regras ativas do usuário
+        2. Filtra regras aplicáveis ao ativo (por scope)
+        3. Ordena por prioridade
+        4. Avalia condições de cada regra
+        5. Executa ações das regras ativadas
+        6. Retorna resultados
+        """
+        rules = await self._get_active_rules(user_id)
+        applicable = self._filter_by_scope(rules, asset_context)
+        sorted_rules = sorted(applicable, key=lambda r: r.priority.value)
+
+        results = []
+        for rule in sorted_rules:
+            triggered, condition_details = await self.evaluator.evaluate_group(
+                rule.condition_group, asset_context
+            )
+
+            actions_executed = []
+            if triggered:
+                for action in rule.actions:
+                    result = await self.executor.execute(action, asset_context, rule)
+                    actions_executed.append(result)
+
+                # Atualiza contadores da regra
+                await self._update_rule_trigger(rule)
+
+            results.append(RuleEvaluationResult(
+                rule_id=rule.rule_id,
+                rule_name=rule.name,
+                triggered=triggered,
+                actions_executed=actions_executed,
+                condition_details=condition_details,
+                asset_ticker=asset_context.get("asset", {}).get("ticker"),
+            ))
+
+        return results
+
+    def _filter_by_scope(self, rules: list[RuleDefinition], context: dict) -> list[RuleDefinition]:
+        """Filtra regras que se aplicam a este ativo."""
+        applicable = []
+        asset = context.get("asset", {})
+
+        for rule in rules:
+            if rule.scope == RuleScope.ALL_ASSETS:
+                applicable.append(rule)
+            elif rule.scope == RuleScope.SPECIFIC_ASSET:
+                if asset.get("ticker") == rule.scope_filter.get("ticker"):
+                    applicable.append(rule)
+            elif rule.scope == RuleScope.ASSET_TYPE:
+                if asset.get("asset_type") == rule.scope_filter.get("asset_type"):
+                    applicable.append(rule)
+            elif rule.scope == RuleScope.SECTOR:
+                if asset.get("sector") == rule.scope_filter.get("sector"):
+                    applicable.append(rule)
+            elif rule.scope == RuleScope.PORTFOLIO:
+                applicable.append(rule)
+
+        return applicable
+
+    async def _get_active_rules(self, user_id: str) -> list[RuleDefinition]:
+        """Busca regras ativas do usuário no banco."""
+        rows = await self.db.execute(
+            select(UserRule).where(
+                UserRule.user_id == user_id,
+                UserRule.is_active == True,
+            )
+        )
+        return [self._row_to_rule(r) for r in rows.scalars().all()]
+
+    async def _update_rule_trigger(self, rule: RuleDefinition):
+        """Atualiza contadores de trigger da regra."""
+        await self.db.execute(
+            update(UserRule).where(UserRule.id == rule.rule_id).values(
+                trigger_count=UserRule.trigger_count + 1,
+                last_triggered_at=datetime.now(),
+            )
+        )
+        await self.db.commit()
+```
+
+---
+
+## 6. Integração com Recommendation Engine (integration.py)
+
+```python
+class RulesIntegration:
+    """
+    Ponto de integração entre o Rules Engine e o Recommendation Engine.
+    Chamado APÓS a recomendação individual e APÓS o ajuste de portfólio.
+    """
+
+    def __init__(self, rules_engine: RulesEngine):
+        self.rules_engine = rules_engine
+
+    async def apply_user_rules(
+        self,
+        user_id: str,
+        ticker: str,
+        recommendation: "AggregatedScore",
+        asset_data: dict,
+        market_data: dict,
+        fundamental_data: dict,
+        portfolio_data: dict,
+    ) -> tuple["AggregatedScore", list[RuleEvaluationResult]]:
+        """
+        Aplica regras do usuário sobre uma recomendação já calculada.
+        Retorna a recomendação (potencialmente modificada) e os resultados das regras.
+
+        Integração:
+        1. Monta contexto completo
+        2. Roda rules engine
+        3. Aplica overrides, ajustes de score, notas
+        4. Retorna recomendação final
+        """
+
+        context = {
+            "user_id": user_id,
+            "asset": asset_data,
+            "market_data": market_data,
+            "fundamental": fundamental_data,
+            "portfolio": portfolio_data,
+            "recommendation": {
+                "action": recommendation.recommendation,
+                "score": recommendation.final_score,
+                "confidence": recommendation.confidence,
+            },
+        }
+
+        rule_results = await self.rules_engine.evaluate_for_asset(user_id, context)
+
+        # Aplica modificações do contexto de volta na recomendação
+        modified = recommendation
+
+        # Override de recomendação (prioridade máxima)
+        if "recommendation_override" in context:
+            override = context["recommendation_override"]
+            modified.recommendation = override["action"]
+            modified.reasons.insert(0, override["source"])
+
+        # Ajuste de score
+        if "score_adjustment" in context:
+            adj = context["score_adjustment"]
+            modified.final_score = adj["new_score"]
+            # Recalcula recomendação baseada no novo score (se não houve override)
+            if "recommendation_override" not in context:
+                if modified.final_score >= 65:
+                    modified.recommendation = "MANTER"
+                elif modified.final_score <= 35:
+                    modified.recommendation = "RETIRAR"
+                else:
+                    modified.recommendation = "REBALANCEAR"
+
+        # Notas
+        if "notes" in context:
+            for note in context["notes"]:
+                modified.reasons.append(f"[{note['source']}] {note['text']}")
+
+        return modified, rule_results
+```
+
+---
+
+## 7. Modelo de Banco
+
+```python
+# models/user_rule.py
+
+class UserRule(Base):
+    __tablename__ = "user_rules"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    user_id = Column(UUID, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, default=True)
+    priority = Column(Integer, default=3)  # 1=CRITICAL, 5=INFO
+    scope = Column(String(50), nullable=False)
+    scope_filter = Column(JSON, default={})
+    condition_group = Column(JSON, nullable=False)
+    actions = Column(JSON, nullable=False)
+    template_id = Column(String(100), nullable=True)
+    trigger_count = Column(Integer, default=0)
+    last_triggered_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=func.now())
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        Index("idx_user_rules_active", "user_id", "is_active"),
+    )
+```
+
+---
+
+## 8. Endpoints da API
+
+```python
+# routers/rules.py
+
+@router.get("/rules")
+async def list_rules(current_user = Depends(get_current_user)):
+    """Lista todas as regras do usuário."""
+    pass
+
+@router.post("/rules")
+async def create_rule(
+    rule: RuleDefinitionSchema,
+    current_user = Depends(get_current_user),
+):
+    """Cria uma regra customizada."""
+    # Validação: máximo 50 regras por usuário
+    # Validação: campos e operadores válidos
+    pass
+
+@router.put("/rules/{rule_id}")
+async def update_rule(rule_id: UUID, rule: RuleDefinitionSchema, current_user = Depends(get_current_user)):
+    """Atualiza uma regra."""
+    pass
+
+@router.delete("/rules/{rule_id}")
+async def delete_rule(rule_id: UUID, current_user = Depends(get_current_user)):
+    """Deleta uma regra."""
+    pass
+
+@router.patch("/rules/{rule_id}/toggle")
+async def toggle_rule(rule_id: UUID, current_user = Depends(get_current_user)):
+    """Ativa/desativa uma regra."""
+    pass
+
+@router.get("/rules/templates")
+async def list_templates(category: Optional[str] = None):
+    """Lista templates de regras disponíveis."""
+    pass
+
+@router.post("/rules/from-template")
+async def create_from_template(
+    template_id: str,
+    customizations: dict,
+    current_user = Depends(get_current_user),
+):
+    """Cria regra a partir de template com customizações."""
+    pass
+
+@router.post("/rules/{rule_id}/simulate")
+async def simulate_rule(
+    rule_id: UUID,
+    days: int = Query(90, ge=7, le=365),
+    current_user = Depends(get_current_user),
+):
+    """
+    Simula a regra contra dados dos últimos N dias.
+    Mostra quantas vezes teria sido ativada e para quais ativos.
+    """
+    pass
+
+@router.post("/rules/test")
+async def test_rule_now(
+    rule: RuleDefinitionSchema,
+    current_user = Depends(get_current_user),
+):
+    """
+    Testa uma regra (sem salvar) contra o estado atual da carteira.
+    Útil para preview antes de criar.
+    """
+    pass
+```
+
+---
+
+## 9. Prompt de UI — Página de Regras
+
+Adicionar ao prompt de design do frontend:
+
+### Página 8: Minhas Regras
+
+**Header:**
+- Título "Minhas Regras" em Fraunces 32px
+- Contador: "7 regras ativas" em cinza
+- Botão accent: "+ Criar Regra"
+
+**Seção "Templates Prontos" (topo, colapsável):**
+- Grid de cards 3 colunas. Cada template:
+  - Ícone Lucide (shield, home, trending-up, etc.) + nome
+  - Descrição em 1 linha cinza
+  - Badge de categoria (Proteção, FII, Estratégia, Técnico, Portfólio)
+  - Botão "Usar" que abre modal de customização
+- Categorias como filtro horizontal: Todos | Proteção | FII | Estratégia | Técnico | Portfólio
+
+**Modal de Criação (a partir de template):**
+- Step 1: Template selecionado com campos customizáveis (sliders numéricos com preview do valor)
+- Step 2: Preview da regra em linguagem natural:
+  "SE o dividend yield mensal for maior que 0.80% E a recomendação do sistema for RETIRAR,
+   ENTÃO bloquear venda e adicionar nota."
+- Step 3: Simulação rápida ("Nos últimos 90 dias, esta regra teria sido ativada 5 vezes")
+- Botão: "Ativar Regra"
+
+**Modal de Criação Avançada (regra do zero):**
+- Bloco "SE" (condição):
+  - Dropdown: campo (Preço Atual, Retorno %, DY, RSI, etc.)
+  - Dropdown: operador (>, <, ==, entre, etc.)
+  - Input: valor
+  - Botão "+ Adicionar Condição" (com toggle AND/OR)
+- Bloco "ENTÃO" (ação):
+  - Dropdown: tipo de ação
+  - Campos dinâmicos baseados no tipo selecionado
+  - Botão "+ Adicionar Ação"
+- Bloco "Escopo":
+  - Radio: Todos os ativos | Tipo específico | Setor | Ativo específico
+  - Filtro condicional baseado na seleção
+- Preview em linguagem natural atualiza em tempo real conforme o usuário configura
+
+**Lista de Regras Ativas:**
+- Cada regra é um card com:
+  - Toggle on/off à esquerda
+  - Nome da regra (bold) + descrição (cinza)
+  - Badge de prioridade: Critical (vermelho), High (coral), Medium (âmbar), Low (cinza)
+  - Badge de escopo: "Todos" | "FIIs" | "PETR4" | "Petróleo e Gás"
+  - Contador: "Ativada 12x" + última ativação: "há 3 dias"
+  - Ações: Editar | Simular | Duplicar | Deletar
+- Drag and drop para reordenar prioridade
+- Regras desativadas ficam com opacidade 50%
+
+**Card "Atividade Recente":**
+- Timeline das últimas ativações de regras:
+  - Timestamp + nome da regra + ticker afetado + ação tomada
+  - Ex: "há 2h — Stop Loss Personalizado ativado para VALE3 → Recomendação forçada RETIRAR"
+
+### Indicadores de Regras na UI
+
+- **Na tabela de ativos (Página Carteira):** Se um ativo tem regra ativa que modificou a recomendação, mostrar ícone pequeno de "regra" (lucide: `shield`) ao lado do badge de recomendação. Tooltip mostra qual regra e o que fez.
+- **No detalhe do ativo (Página Detalhe):** Seção "Regras Aplicadas" abaixo do painel de análise. Lista regras que se aplicam a este ativo com status (ativa/inativa/triggered).
+- **Tags visuais:** Se uma regra adicionou tag (ex: "favorito", "oportunidade"), mostrar como badge colorido ao lado do ticker em qualquer lista.
+
+---
+
+## Resumo das Mudanças
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Regras de decisão | Fixas no código | Fixas + customizáveis pelo usuário |
+| Bloqueio de venda | Não existia | Usuário pode proteger ativos específicos |
+| Ajuste de pesos | Só por perfil de risco | Usuário pode mudar pesos por condição |
+| Alertas customizados | Só predefinidos (preço/stop) | Qualquer combinação de campo + operador |
+| Templates | Não existia | 7+ templates prontos customizáveis |
+| Simulação de regra | Não existia | Testa regra contra últimos N dias |
+| Override de recomendação | Não existia | Usuário pode forçar MANTER/RETIRAR por condição |
+| Transparência | Recomendação sem explicação de regra | Cada regra aplicada é visível na UI |
+| Limite | Não aplicável | Máximo 50 regras por usuário |

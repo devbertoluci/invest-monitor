@@ -21,6 +21,7 @@ import SettingsPage from "@/pages/settings-page";
 import BacktestPage from "@/pages/backtest-page";
 import PortfolioIntelligencePage from "@/pages/portfolio-intelligence-page";
 import RiskReportPage from "@/pages/risk-report-page";
+import RulesPage from "@/pages/rules-page";
 
 function Breadcrumb() {
   const [location] = useLocation();
@@ -31,6 +32,7 @@ function Breadcrumb() {
     recommendations: "Recomendacoes",
     backtest: "Backtest",
     alerts: "Alertas",
+    rules: "Regras",
     settings: "Configuracoes",
   };
 
@@ -79,6 +81,7 @@ function AuthenticatedLayout() {
               <Route path="/recommendations" component={RecommendationsPage} />
               <Route path="/backtest" component={BacktestPage} />
               <Route path="/alerts" component={AlertsPage} />
+              <Route path="/rules" component={RulesPage} />
               <Route path="/settings" component={SettingsPage} />
               <Route path="/">
                 <Redirect to="/dashboard" />

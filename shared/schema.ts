@@ -352,3 +352,37 @@ export type BacktestRun = typeof backtestRuns.$inferSelect;
 export type InsertBacktestRun = z.infer<typeof insertBacktestRunSchema>;
 export type BacktestTrade = typeof backtestTrades.$inferSelect;
 export type InsertBacktestTrade = z.infer<typeof insertBacktestTradeSchema>;
+
+export const userRules = pgTable("user_rules", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  userId: varchar("user_id", { length: 36 })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  name: varchar("name", { length: 200 }).notNull(),
+  description: text("description"),
+  isActive: boolean("is_active").notNull().default(true),
+  priority: integer("priority").notNull().default(3),
+  scope: text("scope").notNull(),
+  scopeFilter: jsonb("scope_filter").default({}),
+  conditionGroup: jsonb("condition_group").notNull(),
+  actions: jsonb("actions").notNull(),
+  templateId: varchar("template_id", { length: 100 }),
+  triggerCount: integer("trigger_count").notNull().default(0),
+  lastTriggeredAt: timestamp("last_triggered_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertUserRuleSchema = createInsertSchema(userRules).omit({
+  id: true,
+  userId: true,
+  triggerCount: true,
+  lastTriggeredAt: true,
+  createdAt: true,
+  updatedAt: true,
+});
+
+export type UserRule = typeof userRules.$inferSelect;
+export type InsertUserRule = z.infer<typeof insertUserRuleSchema>;

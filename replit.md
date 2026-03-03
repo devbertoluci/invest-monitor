@@ -22,6 +22,7 @@ Key features include:
 - **Portfolio Intelligence:** Analyzes diversification, correlation, concentration, and factor exposure, adjusting recommendations based on portfolio context.
 - **Real-time Event System:** Utilizes WebSockets for real-time price updates, recommendation changes, alert triggers, and system notifications.
 - **Market Data Service (Melhoria #6):** Resilient multi-provider data fetching with fallback chains, 3-tier in-memory cache, circuit breakers, data quality gates, and health monitoring. Frontend freshness indicators show data source quality in real-time.
+- **Custom Rules Engine (Melhoria #7):** IF→THEN rule engine with visual builder, 8 pre-built templates, rule simulation, and recommendation engine integration. Users create rules without code to override recommendations, block sells, adjust analysis weights, tag assets, and trigger alerts.
 - **Alert System:** Allows users to set price targets, stop losses, and take profit alerts.
 - **Command Palette:** Global search and navigation functionality.
 - **Dark/Light Mode:** User-selectable theme.
@@ -38,8 +39,21 @@ Located in `server/market-data/`, the service provides:
 - **Frontend:** PriceDisplay freshness dots (realtime/recent/delayed/stale), DataSourceBanner on Dashboard, Provider Health panel in Settings
 - **Market Simulator Integration:** Uses real prices every 60s via batch fetch, falls back to simulated random walks only when all providers fail
 
+### Custom Rules Engine Architecture
+Located in `server/rules-engine/`, the engine provides:
+- **Types:** 30+ condition fields, 11 operators, 9 action types, 5 priority levels, 5 scope types
+- **Condition Evaluator:** Reads from AssetContext (asset, portfolio, recommendation, fundamental, technical, market_data) and evaluates conditions with AND/OR logic groups
+- **Action Executor:** Executes actions: override_recommendation, block_sell, block_buy, adjust_score, adjust_pillar_weight, send_alert, send_urgent_alert, add_note, tag_asset
+- **Rule Templates:** 8 pre-built templates: stop_loss_custom, take_profit_custom, fii_dy_protection, fii_vacancia_alert, dividend_stock_ignore_technical, max_asset_weight, rsi_oversold_alert, long_hold_negative
+- **Engine Orchestrator:** Loads rules from DB, filters by scope (all_assets/specific_asset/asset_type/sector/portfolio), sorts by priority, evaluates conditions, executes actions, merges side effects
+- **Integration:** Applies user rules after recommendation engine produces results, merging rule-driven overrides
+- **API Routes:** `GET/POST /rules`, `PUT/DELETE /rules/:id`, `PATCH /rules/:id/toggle`, `GET /rules/templates`, `POST /rules/from-template`, `POST /rules/test`
+- **Frontend:** Rules page with collapsible template gallery, template customization modal (sliders + natural language preview), advanced rule builder dialog, active rules list with toggle/edit/delete
+- **Limits:** Max 50 rules per user, priority levels 1-5 (Critico/Alto/Medio/Baixo/Info)
+- **DB Table:** `user_rules` with jsonb columns for conditionGroup, actions, scopeFilter
+
 ### System Design Choices
-The architecture separates client and server concerns, with a shared schema for Drizzle and Zod validation. The recommendation engine, backtesting module, portfolio intelligence module, risk management module, and market data service are designed as distinct, modular components within the backend, facilitating maintainability and scalability. The real-time event system uses an in-memory EventEmitter-based pub/sub bus with WebSocket integration for efficient client-server communication. The market data service provides real prices from external APIs with graceful degradation through fallback chains and multi-layer caching.
+The architecture separates client and server concerns, with a shared schema for Drizzle and Zod validation. The recommendation engine, backtesting module, portfolio intelligence module, risk management module, market data service, and custom rules engine are designed as distinct, modular components within the backend, facilitating maintainability and scalability. The real-time event system uses an in-memory EventEmitter-based pub/sub bus with WebSocket integration for efficient client-server communication. The market data service provides real prices from external APIs with graceful degradation through fallback chains and multi-layer caching.
 
 ## External Dependencies
 - **Frontend Framework:** React 18

@@ -41,7 +41,38 @@ import {
   ScenarioSeverity,
 } from "./risk-management";
 import { getMarketDataService } from "./market-data";
+import { rulesEngine, rulesIntegration, RULE_TEMPLATES } from "./rules-engine";
+import type { RuleDefinition } from "./rules-engine/types";
+import { CONDITION_FIELDS, CONDITION_OPERATORS, ACTION_TYPES } from "./rules-engine/types";
 import { z } from "zod";
+
+const conditionSchema = z.object({
+  field: z.string().refine(f => f in CONDITION_FIELDS, { message: "Campo de condicao invalido" }),
+  operator: z.string().refine(o => o in CONDITION_OPERATORS, { message: "Operador invalido" }),
+  value: z.union([z.number(), z.string(), z.array(z.union([z.number(), z.string()]))]),
+});
+
+const conditionGroupSchema: z.ZodType<any> = z.object({
+  logic: z.enum(["AND", "OR"]),
+  conditions: z.array(conditionSchema).min(1, "Pelo menos uma condicao e obrigatoria"),
+});
+
+const actionSchema = z.object({
+  type: z.string().refine(t => t in ACTION_TYPES, { message: "Tipo de acao invalido" }),
+  params: z.record(z.any()).default({}),
+});
+
+const rulePayloadSchema = z.object({
+  name: z.string().min(1, "Nome e obrigatorio").max(100),
+  description: z.string().max(500).default(""),
+  isActive: z.boolean().default(true),
+  priority: z.number().int().min(1).max(5).default(3),
+  scope: z.enum(["all_assets", "specific_asset", "asset_type", "sector", "portfolio"]).default("all_assets"),
+  scopeFilter: z.record(z.any()).default({}),
+  conditionGroup: conditionGroupSchema,
+  actions: z.array(actionSchema).min(1, "Pelo menos uma acao e obrigatoria"),
+  templateId: z.string().nullable().optional(),
+});
 
 const backtestConfigSchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -344,10 +375,66 @@ export async function registerRoutes(
     eventBus.publish(systemAnalysisEvent(req.params.id, userId, "started", assetsList.length));
     const startMs = Date.now();
 
+    const totalPortfolioValue = assetsList.reduce((sum, a) => sum + parseFloat(a.currentValue || "0"), 0);
+    const totalReturn = totalPortfolioValue > 0
+      ? assetsList.reduce((sum, a) => sum + parseFloat(a.currentValue || "0") - parseFloat(a.totalInvested || "0"), 0) / totalPortfolioValue * 100
+      : 0;
+
     const recommendations = [];
     for (const asset of assetsList) {
       const oldRec = asset.lastRecommendation || "";
       const rec = generateRecommendation(asset, user?.riskProfile || "MODERADO");
+
+      try {
+        const assetValue = parseFloat(asset.currentValue || "0");
+        const assetWeight = totalPortfolioValue > 0 ? (assetValue / totalPortfolioValue) * 100 : 0;
+        const rulesResult = await rulesIntegration.applyUserRules(
+          userId,
+          asset.ticker,
+          {
+            action: rec.recommendation.action,
+            score: rec.recommendation.score,
+            confidence: rec.recommendation.confidence,
+            reasons: [...rec.recommendation.reasons],
+          },
+          {
+            asset_type: asset.assetType,
+            sector: asset.sector || "",
+            current_price: parseFloat(asset.currentPrice || "0"),
+            average_price: parseFloat(asset.averagePrice || "0"),
+            return_pct: parseFloat(asset.returnPct || "0"),
+            quantity: parseFloat(asset.quantity || "0"),
+            total_invested: parseFloat(asset.totalInvested || "0"),
+            current_value: assetValue,
+            holding_days: asset.purchaseDate
+              ? Math.floor((Date.now() - new Date(asset.purchaseDate).getTime()) / 86400000)
+              : 0,
+            fundamental: {},
+            technical: {},
+            market_data: {},
+          },
+          {
+            total_value: totalPortfolioValue,
+            asset_weight_pct: assetWeight,
+            sector_weight_pct: 0,
+            portfolio_return_pct: totalReturn,
+          },
+        );
+
+        rec.recommendation.action = rulesResult.recommendation.action;
+        rec.recommendation.score = rulesResult.recommendation.score;
+        rec.recommendation.confidence = rulesResult.recommendation.confidence;
+        rec.recommendation.reasons = rulesResult.recommendation.reasons;
+
+        if (rulesResult.ruleResults.some(r => r.triggered)) {
+          (rec as any).rulesApplied = rulesResult.ruleResults
+            .filter(r => r.triggered)
+            .map(r => ({ ruleId: r.ruleId, ruleName: r.ruleName, actions: r.actionsExecuted }));
+        }
+      } catch (err) {
+        console.error(`[rules-engine] Error applying rules for ${asset.ticker}:`, err);
+      }
+
       await storage.updateAsset(asset.id, {
         lastRecommendation: rec.recommendation.action,
         recommendationConfidence: rec.recommendation.confidence.toString(),
@@ -941,6 +1028,223 @@ export async function registerRoutes(
       res.json(data);
     } catch (e: any) {
       res.status(503).json({ message: e.message });
+    }
+  });
+
+  // ══════════════════════════════════════════
+  // Rules Engine
+  // ══════════════════════════════════════════
+
+  app.get("/api/v1/rules/templates", authMiddleware, async (req, res) => {
+    try {
+      const category = req.query.category as string | undefined;
+      let templates = RULE_TEMPLATES;
+      if (category) {
+        templates = templates.filter((t) => t.category === category);
+      }
+      res.json(templates);
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/rules", authMiddleware, async (req, res) => {
+    try {
+      const rules = await storage.getUserRulesByUserId(req.userId!);
+      res.json(rules);
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.post("/api/v1/rules", authMiddleware, async (req, res) => {
+    try {
+      const existing = await storage.getUserRulesByUserId(req.userId!);
+      if (existing.length >= 50) {
+        return res.status(400).json({ message: "Limite de 50 regras por usuario atingido." });
+      }
+      const parsed = rulePayloadSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ message: parsed.error.errors.map(e => e.message).join(", ") });
+      }
+      const data = parsed.data;
+      const rule = await storage.createUserRule(req.userId!, {
+        name: data.name,
+        description: data.description,
+        isActive: data.isActive,
+        priority: data.priority,
+        scope: data.scope,
+        scopeFilter: data.scopeFilter,
+        conditionGroup: data.conditionGroup,
+        actions: data.actions,
+        templateId: data.templateId || null,
+      });
+      res.status(201).json(rule);
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.put("/api/v1/rules/:id", authMiddleware, async (req, res) => {
+    try {
+      const existing = await storage.getUserRule(req.params.id);
+      if (!existing || existing.userId !== req.userId) {
+        return res.status(404).json({ message: "Regra nao encontrada" });
+      }
+      const partial = rulePayloadSchema.partial().safeParse(req.body);
+      if (!partial.success) {
+        return res.status(400).json({ message: partial.error.errors.map(e => e.message).join(", ") });
+      }
+      const data = partial.data;
+      const rule = await storage.updateUserRule(req.params.id, {
+        ...(data.name !== undefined && { name: data.name }),
+        ...(data.description !== undefined && { description: data.description }),
+        ...(data.isActive !== undefined && { isActive: data.isActive }),
+        ...(data.priority !== undefined && { priority: data.priority }),
+        ...(data.scope !== undefined && { scope: data.scope }),
+        ...(data.scopeFilter !== undefined && { scopeFilter: data.scopeFilter }),
+        ...(data.conditionGroup !== undefined && { conditionGroup: data.conditionGroup }),
+        ...(data.actions !== undefined && { actions: data.actions }),
+      });
+      res.json(rule);
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.delete("/api/v1/rules/:id", authMiddleware, async (req, res) => {
+    try {
+      const existing = await storage.getUserRule(req.params.id);
+      if (!existing || existing.userId !== req.userId) {
+        return res.status(404).json({ message: "Regra nao encontrada" });
+      }
+      await storage.deleteUserRule(req.params.id);
+      res.json({ ok: true });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.patch("/api/v1/rules/:id/toggle", authMiddleware, async (req, res) => {
+    try {
+      const existing = await storage.getUserRule(req.params.id);
+      if (!existing || existing.userId !== req.userId) {
+        return res.status(404).json({ message: "Regra nao encontrada" });
+      }
+      const rule = await storage.toggleUserRule(req.params.id);
+      res.json(rule);
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.post("/api/v1/rules/from-template", authMiddleware, async (req, res) => {
+    try {
+      const existing = await storage.getUserRulesByUserId(req.userId!);
+      if (existing.length >= 50) {
+        return res.status(400).json({ message: "Limite de 50 regras por usuario atingido." });
+      }
+      const { templateId, customizations } = req.body;
+      const template = RULE_TEMPLATES.find((t) => t.templateId === templateId);
+      if (!template) {
+        return res.status(404).json({ message: "Template nao encontrado" });
+      }
+
+      const config = JSON.parse(JSON.stringify(template.defaultConfig));
+      if (customizations && typeof customizations === "object") {
+        for (const [field, value] of Object.entries(customizations)) {
+          for (const cond of config.conditionGroup.conditions) {
+            if (cond.field === field) {
+              cond.value = value;
+            }
+          }
+        }
+      }
+
+      const rule = await storage.createUserRule(req.userId!, {
+        name: template.name,
+        description: template.description,
+        isActive: true,
+        priority: 3,
+        scope: config.scope,
+        scopeFilter: config.scopeFilter || {},
+        conditionGroup: config.conditionGroup,
+        actions: config.actions,
+        templateId,
+      });
+      res.status(201).json(rule);
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.post("/api/v1/rules/test", authMiddleware, async (req, res) => {
+    try {
+      const testParsed = rulePayloadSchema.pick({ conditionGroup: true, actions: true }).merge(z.object({
+        name: z.string().optional(),
+        description: z.string().optional(),
+        scope: z.string().optional(),
+        scopeFilter: z.record(z.any()).optional(),
+        priority: z.number().int().min(1).max(5).optional(),
+      })).safeParse(req.body);
+      if (!testParsed.success) {
+        return res.status(400).json({ message: testParsed.error.errors.map(e => e.message).join(", ") });
+      }
+      const { name, description, scope, scopeFilter, conditionGroup, actions, priority } = testParsed.data;
+
+      const ruleDef: RuleDefinition = {
+        name: name || "Teste",
+        description: description || "",
+        isActive: true,
+        priority: priority || 3,
+        scope: scope || "all_assets",
+        scopeFilter: scopeFilter || {},
+        conditionGroup,
+        actions,
+      };
+
+      const portfolios = await storage.getPortfoliosByUser(req.userId!);
+      const results: any[] = [];
+
+      for (const portfolio of portfolios) {
+        const allAssets = await storage.getAssetsByPortfolio(portfolio.id);
+        const totalValue = allAssets.reduce((s, a) => s + Number(a.currentValue || 0), 0);
+
+        for (const asset of allAssets) {
+          const ctx = {
+            user_id: req.userId!,
+            asset: {
+              ticker: asset.ticker,
+              asset_type: asset.assetType,
+              current_price: Number(asset.currentPrice || 0),
+              average_price: Number(asset.averagePrice || 0),
+              return_pct: Number(asset.returnPct || 0),
+              quantity: Number(asset.quantity || 0),
+              total_invested: Number(asset.totalInvested || 0),
+              current_value: Number(asset.currentValue || 0),
+            },
+            portfolio: {
+              total_value: totalValue,
+              asset_weight_pct: totalValue > 0 ? (Number(asset.currentValue || 0) / totalValue) * 100 : 0,
+            },
+            recommendation: {
+              action: asset.lastRecommendation || "MANTER",
+              score: 50,
+              confidence: Number(asset.recommendationConfidence || 0),
+            },
+          };
+          const result = rulesEngine.evaluateRuleDefinition(ruleDef, ctx as any);
+          results.push(result);
+        }
+      }
+
+      res.json({
+        totalEvaluations: results.length,
+        triggered: results.filter((r) => r.triggered).length,
+        results,
+      });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
     }
   });
 
