@@ -69,6 +69,17 @@ app.use((req, res, next) => {
 
   await registerRoutes(httpServer, app);
 
+  const { setupWebSocket, stopWebSocket, startMarketSimulation, stopMarketSimulation } = await import("./events");
+  setupWebSocket(httpServer);
+  startMarketSimulation();
+
+  const shutdown = () => {
+    stopMarketSimulation();
+    stopWebSocket();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
     const status = err.status || err.statusCode || 500;
     const message = err.message || "Internal Server Error";

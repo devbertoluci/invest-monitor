@@ -1,0 +1,1313 @@
+# Prompt Replit Agent — Melhoria #5: Gestão de Risco Consolidada (VaR, Monte Carlo, Stress Test)
+
+> Este prompt ADICIONA um módulo de análise de risco avançada ao sistema existente.
+> Depende das Melhorias #1 a #4 já implementadas.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+O sistema atual calcula risco superficialmente — um Sharpe aqui, um drawdown ali, tudo fragmentado. Falta uma visão consolidada de **quanto a carteira pode perder** em cenários realistas. Este módulo responde às perguntas mais importantes para qualquer investidor:
+
+1. "Qual o máximo que posso perder em um mês com 95% de confiança?"
+2. "Se o petróleo cair 30%, o que acontece com minha carteira?"
+3. "Qual a probabilidade de eu ter lucro nos próximos 6 meses?"
+4. "Meu risco está adequado ao meu perfil?"
+
+A resposta vem via **Value at Risk (VaR)**, **Simulação de Monte Carlo**, **Stress Tests** e um **Risk Score** consolidado com grau de adequação ao perfil do investidor.
+
+---
+
+## Arquitetura do Módulo
+
+### Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── risk_management/
+│   │   ├── __init__.py
+│   │   ├── orchestrator.py              # Orquestrador principal
+│   │   ├── var_calculator.py            # Value at Risk (paramétrico + histórico)
+│   │   ├── monte_carlo.py               # Simulação de Monte Carlo
+│   │   ├── stress_tester.py             # Testes de estresse com cenários
+│   │   ├── drawdown_analyzer.py         # Análise avançada de drawdown
+│   │   ├── risk_metrics.py              # Sharpe, Sortino, Calmar, Beta, Treynor
+│   │   ├── risk_scorer.py               # Score consolidado de risco
+│   │   ├── risk_profile_matcher.py      # Adequação ao perfil do investidor
+│   │   └── models.py                    # Dataclasses do módulo
+├── models/
+│   ├── risk_report.py                   # Modelo de banco para relatórios salvos
+├── routers/
+│   ├── risk.py                          # Endpoints da API
+```
+
+---
+
+## 1. Modelos de Dados (models.py)
+
+```python
+from dataclasses import dataclass, field
+from datetime import date
+from enum import Enum
+from typing import Optional
+
+
+class ConfidenceLevel(float, Enum):
+    CL_90 = 0.90
+    CL_95 = 0.95
+    CL_99 = 0.99
+
+
+class RiskGrade(str, Enum):
+    VERY_LOW = "Muito Baixo"
+    LOW = "Baixo"
+    MODERATE = "Moderado"
+    HIGH = "Alto"
+    VERY_HIGH = "Muito Alto"
+    EXTREME = "Extremo"
+
+
+class ScenarioSeverity(str, Enum):
+    MILD = "Leve"
+    MODERATE = "Moderado"
+    SEVERE = "Severo"
+    EXTREME = "Extremo"
+    HISTORICAL = "Histórico Real"
+
+
+# ══════════════════════════════════════════
+# Value at Risk
+# ══════════════════════════════════════════
+
+@dataclass
+class VaRResult:
+    """Resultado do cálculo de Value at Risk."""
+    # VaR Paramétrico (assume distribuição normal)
+    parametric_var_1d: float       # Perda máxima em 1 dia (R$)
+    parametric_var_1d_pct: float   # Em %
+    parametric_var_30d: float      # Perda máxima em 30 dias (R$)
+    parametric_var_30d_pct: float
+
+    # VaR Histórico (usa retornos reais)
+    historical_var_1d: float
+    historical_var_1d_pct: float
+    historical_var_30d: float
+    historical_var_30d_pct: float
+
+    # CVaR / Expected Shortfall (perda média quando VaR é ultrapassado)
+    cvar_1d: float
+    cvar_1d_pct: float
+    cvar_30d: float
+    cvar_30d_pct: float
+
+    confidence_level: float  # 0.95 normalmente
+    portfolio_value: float
+    calculation_period_days: int  # Quantos dias de dados usados
+
+    interpretation: str
+    # "Com 95% de confiança, sua carteira não deve perder mais que
+    #  R$ 8.430 (6,6%) em um período de 30 dias."
+
+
+@dataclass
+class VaRBreakdown:
+    """VaR decomposto por ativo — mostra quem contribui mais para o risco."""
+    ticker: str
+    asset_name: str
+    weight_pct: float
+    individual_var_pct: float
+    marginal_var_pct: float
+    # Quanto o VaR total muda se este ativo fosse removido
+    component_var_pct: float
+    # Contribuição proporcional deste ativo ao VaR total
+    risk_contribution_pct: float
+    # % do risco total atribuído a este ativo
+    diversification_benefit: float
+    # Quanto de risco este ativo "economiza" via diversificação
+
+
+# ══════════════════════════════════════════
+# Monte Carlo
+# ══════════════════════════════════════════
+
+@dataclass
+class MonteCarloConfig:
+    """Configuração da simulação."""
+    num_simulations: int = 10000
+    horizon_days: int = 180
+    confidence_levels: list[float] = field(
+        default_factory=lambda: [0.05, 0.25, 0.50, 0.75, 0.95]
+    )
+    use_correlated_returns: bool = True
+    # Se True, usa decomposição de Cholesky para manter correlações
+    include_dividends: bool = True
+    estimated_annual_dividend_yield: float = 0.05
+
+
+@dataclass
+class MonteCarloResult:
+    """Resultado da simulação de Monte Carlo."""
+    config: MonteCarloConfig
+
+    # Distribuição de resultados finais
+    final_values: list[float]
+    # Lista de 10000 valores finais simulados (para histograma)
+
+    # Percentis do valor final
+    percentile_5: float    # Pior cenário (5% de chance de ser pior)
+    percentile_25: float   # Cenário pessimista
+    percentile_50: float   # Cenário mediano (mais provável)
+    percentile_75: float   # Cenário otimista
+    percentile_95: float   # Melhor cenário (5% de chance de ser melhor)
+
+    # Retornos em %
+    return_percentile_5_pct: float
+    return_percentile_25_pct: float
+    return_percentile_50_pct: float
+    return_percentile_75_pct: float
+    return_percentile_95_pct: float
+
+    # Probabilidades
+    probability_profit: float
+    # % de simulações que terminaram com lucro
+    probability_loss_10pct: float
+    # % de simulações com perda > 10%
+    probability_loss_20pct: float
+    # % de simulações com perda > 20%
+    probability_gain_20pct: float
+    # % de simulações com ganho > 20%
+
+    # Fan chart data (para gráfico de leque)
+    fan_chart: list[dict]
+    # [{"day": 0, "p5": 100000, "p25": 100000, "p50": 100000, "p75": 100000, "p95": 100000}, ...]
+    # Um ponto por semana do horizonte
+
+    # Métricas
+    expected_return_pct: float
+    expected_volatility_pct: float
+    worst_simulation_return_pct: float
+    best_simulation_return_pct: float
+
+    initial_value: float
+    horizon_days: int
+    num_simulations: int
+
+    interpretation: str
+
+
+# ══════════════════════════════════════════
+# Stress Test
+# ══════════════════════════════════════════
+
+@dataclass
+class StressScenario:
+    """Definição de um cenário de estresse."""
+    scenario_id: str
+    name: str
+    description: str
+    severity: ScenarioSeverity
+
+    # Choques aplicados (fator → variação %)
+    factor_shocks: dict[str, float]
+    # Ex: {"PETROLEO": -30, "DOLAR": +15, "SELIC": +2}
+
+    # Ou choque direto em índices
+    index_shocks: dict[str, float]
+    # Ex: {"IBOV": -25, "SP500": -15}
+
+    # Referência histórica (se aplicável)
+    historical_reference: Optional[str]
+    # Ex: "Crise COVID Março 2020"
+    historical_date_range: Optional[tuple[str, str]]
+
+
+@dataclass
+class StressTestResult:
+    """Resultado de um cenário de estresse."""
+    scenario: StressScenario
+    portfolio_impact_pct: float
+    portfolio_impact_brl: float
+    portfolio_value_after: float
+
+    # Impacto por ativo
+    asset_impacts: list[dict]
+    # [{"ticker": "PETR4", "impact_pct": -22.5, "impact_brl": -1750, "value_after": 6030}]
+
+    # Os 3 ativos mais afetados
+    most_affected: list[str]
+    # Os 3 ativos mais resilientes
+    most_resilient: list[str]
+
+    recovery_estimate_days: Optional[int]
+    # Estimativa de dias para recuperar (baseado em eventos históricos similares)
+
+    interpretation: str
+
+
+# ══════════════════════════════════════════
+# Drawdown Avançado
+# ══════════════════════════════════════════
+
+@dataclass
+class DrawdownAnalysis:
+    """Análise detalhada de drawdowns históricos da carteira."""
+    current_drawdown_pct: float
+    current_drawdown_brl: float
+    current_drawdown_start: Optional[str]
+    current_drawdown_days: int
+    is_in_drawdown: bool
+
+    max_drawdown_pct: float
+    max_drawdown_brl: float
+    max_drawdown_start: str
+    max_drawdown_end: str
+    max_drawdown_recovery_date: Optional[str]
+    max_drawdown_duration_days: int
+    max_drawdown_recovery_days: Optional[int]
+
+    # Top 5 piores drawdowns
+    top_drawdowns: list[dict]
+    # [{"rank": 1, "pct": -18.3, "start": "2024-01-15", "end": "2024-02-20",
+    #   "duration_days": 36, "recovery_days": 52, "cause_estimate": "Queda do petróleo"}]
+
+    avg_drawdown_pct: float
+    avg_drawdown_duration_days: float
+    avg_recovery_days: float
+
+    # Probabilidade de drawdown
+    probability_dd_5pct: float   # Chance de cair 5% do pico
+    probability_dd_10pct: float  # Chance de cair 10%
+    probability_dd_20pct: float  # Chance de cair 20%
+
+    drawdown_curve: list[dict]
+    # [{"date": "2024-01-01", "drawdown_pct": -3.2, "days_from_peak": 15}]
+
+
+# ══════════════════════════════════════════
+# Métricas Consolidadas
+# ══════════════════════════════════════════
+
+@dataclass
+class RiskMetrics:
+    """Todas as métricas de risco-retorno em um só lugar."""
+    # Retorno
+    annualized_return_pct: float
+    cumulative_return_pct: float
+
+    # Volatilidade
+    daily_volatility_pct: float
+    annualized_volatility_pct: float
+    downside_volatility_pct: float
+
+    # Risco-Retorno
+    sharpe_ratio: float
+    sortino_ratio: float
+    calmar_ratio: float
+    treynor_ratio: float
+    information_ratio: float
+
+    # Beta e Alpha
+    beta_ibov: float          # Beta em relação ao Ibovespa
+    beta_sp500: float         # Beta em relação ao S&P 500
+    alpha_annualized: float   # Alpha anualizado (Jensen's Alpha)
+
+    # Tail Risk
+    skewness: float           # Assimetria da distribuição de retornos
+    kurtosis: float           # Curtose (caudas pesadas)
+    max_daily_loss_pct: float
+    max_daily_gain_pct: float
+
+    # Ulcer Index (mede desconforto do investidor com drawdowns)
+    ulcer_index: float
+    pain_index: float
+
+    calculation_period: str   # "1A", "3A", etc.
+    calculation_start: str
+    calculation_end: str
+
+
+# ══════════════════════════════════════════
+# Risk Score e Profile Matching
+# ══════════════════════════════════════════
+
+@dataclass
+class RiskScore:
+    """Score consolidado de risco do portfólio."""
+    overall_score: float       # 0-100 (0 = sem risco, 100 = risco extremo)
+    grade: RiskGrade
+    components: dict[str, float]
+    # {"volatility": 45, "var": 62, "concentration": 38, "drawdown": 55, "stress": 70}
+
+    # Comparação com limites do perfil do investidor
+    profile_risk_limit: float   # Score máximo aceitável para o perfil
+    is_within_profile: bool
+    excess_risk: float          # Quanto excede o limite (0 se dentro)
+
+    summary: str
+    warnings: list[str]
+    actions_recommended: list[str]
+
+
+@dataclass
+class ProfileMatch:
+    """Adequação do risco da carteira ao perfil do investidor."""
+    user_risk_profile: str  # CONSERVADOR, MODERADO, AGRESSIVO
+    portfolio_risk_grade: RiskGrade
+    is_adequate: bool
+    adequacy_score: float  # 0-100 (100 = perfeitamente adequado)
+
+    # Limites do perfil
+    max_volatility_annual: float
+    actual_volatility_annual: float
+    max_var_30d_pct: float
+    actual_var_30d_pct: float
+    max_drawdown_acceptable: float
+    actual_max_drawdown: float
+    max_single_asset_pct: float
+    actual_max_single_asset: float
+
+    violations: list[str]
+    # ["Volatilidade de 28% excede limite de 18% para perfil Conservador"]
+    suggestions: list[str]
+
+
+# ══════════════════════════════════════════
+# Resultado Consolidado
+# ══════════════════════════════════════════
+
+@dataclass
+class RiskReport:
+    """Relatório completo de risco."""
+    portfolio_id: str
+    portfolio_value: float
+    generated_at: str
+
+    var_result: VaRResult
+    var_breakdown: list[VaRBreakdown]
+    monte_carlo: MonteCarloResult
+    stress_tests: list[StressTestResult]
+    drawdown_analysis: DrawdownAnalysis
+    risk_metrics: RiskMetrics
+    risk_score: RiskScore
+    profile_match: ProfileMatch
+```
+
+---
+
+## 2. VaR Calculator (var_calculator.py)
+
+```python
+import numpy as np
+from scipy import stats
+
+
+class VaRCalculator:
+    """
+    Calcula Value at Risk usando dois métodos:
+    1. Paramétrico (variância-covariância) — assume normalidade
+    2. Histórico (simulação histórica) — sem premissa de distribuição
+
+    Também calcula CVaR (Expected Shortfall) que mede a perda média
+    quando o VaR é ultrapassado — métrica mais conservadora.
+    """
+
+    def calculate(
+        self,
+        portfolio_value: float,
+        returns_matrix: dict[str, list[float]],
+        weights: dict[str, float],
+        confidence: float = 0.95,
+        period_days: int = 252,
+    ) -> VaRResult:
+        """
+        returns_matrix: {"PETR4": [0.01, -0.02, ...], "VALE3": [...]}
+        weights: {"PETR4": 0.30, "VALE3": 0.25, ...}
+        """
+
+        tickers = list(returns_matrix.keys())
+        w = np.array([weights[t] for t in tickers])
+        R = np.array([returns_matrix[t] for t in tickers])
+
+        # Retornos do portfólio
+        portfolio_returns = np.dot(w, R)
+
+        # ── VaR Paramétrico ──
+        mu = np.mean(portfolio_returns)
+        sigma = np.std(portfolio_returns)
+        z_score = stats.norm.ppf(1 - confidence)
+
+        param_var_1d_pct = -(mu + z_score * sigma)
+        param_var_1d = portfolio_value * param_var_1d_pct
+
+        # Escala para 30 dias (raiz quadrada do tempo)
+        param_var_30d_pct = param_var_1d_pct * np.sqrt(30)
+        param_var_30d = portfolio_value * param_var_30d_pct
+
+        # ── VaR Histórico ──
+        sorted_returns = np.sort(portfolio_returns)
+        index = int((1 - confidence) * len(sorted_returns))
+
+        hist_var_1d_pct = -sorted_returns[index]
+        hist_var_1d = portfolio_value * hist_var_1d_pct
+        hist_var_30d_pct = hist_var_1d_pct * np.sqrt(30)
+        hist_var_30d = portfolio_value * hist_var_30d_pct
+
+        # ── CVaR (Expected Shortfall) ──
+        # Média dos retornos piores que o VaR
+        tail_returns = sorted_returns[:index + 1]
+        cvar_1d_pct = -np.mean(tail_returns) if len(tail_returns) > 0 else hist_var_1d_pct
+        cvar_1d = portfolio_value * cvar_1d_pct
+        cvar_30d_pct = cvar_1d_pct * np.sqrt(30)
+        cvar_30d = portfolio_value * cvar_30d_pct
+
+        # ── Interpretação ──
+        interpretation = (
+            f"Com {confidence*100:.0f}% de confiança, sua carteira de "
+            f"R$ {portfolio_value:,.0f} não deve perder mais que "
+            f"R$ {param_var_30d:,.0f} ({param_var_30d_pct*100:.1f}%) "
+            f"em um período de 30 dias. "
+            f"No pior cenário dentro dessa faixa, a perda média seria de "
+            f"R$ {cvar_30d:,.0f} ({cvar_30d_pct*100:.1f}%)."
+        )
+
+        return VaRResult(
+            parametric_var_1d=round(param_var_1d, 2),
+            parametric_var_1d_pct=round(param_var_1d_pct * 100, 2),
+            parametric_var_30d=round(param_var_30d, 2),
+            parametric_var_30d_pct=round(param_var_30d_pct * 100, 2),
+            historical_var_1d=round(hist_var_1d, 2),
+            historical_var_1d_pct=round(hist_var_1d_pct * 100, 2),
+            historical_var_30d=round(hist_var_30d, 2),
+            historical_var_30d_pct=round(hist_var_30d_pct * 100, 2),
+            cvar_1d=round(cvar_1d, 2),
+            cvar_1d_pct=round(cvar_1d_pct * 100, 2),
+            cvar_30d=round(cvar_30d, 2),
+            cvar_30d_pct=round(cvar_30d_pct * 100, 2),
+            confidence_level=confidence,
+            portfolio_value=portfolio_value,
+            calculation_period_days=period_days,
+            interpretation=interpretation,
+        )
+
+    def decompose_var(
+        self,
+        portfolio_value: float,
+        returns_matrix: dict[str, list[float]],
+        weights: dict[str, float],
+        asset_names: dict[str, str],
+        confidence: float = 0.95,
+    ) -> list[VaRBreakdown]:
+        """
+        Decompõe o VaR total em contribuições por ativo.
+        Mostra quanto cada ativo contribui para o risco total
+        e quanto de risco é "economizado" pela diversificação.
+        """
+        tickers = list(returns_matrix.keys())
+        n = len(tickers)
+        w = np.array([weights[t] for t in tickers])
+        R = np.array([returns_matrix[t] for t in tickers])
+
+        # Matriz de covariância
+        cov_matrix = np.cov(R)
+        if cov_matrix.ndim == 0:
+            cov_matrix = np.array([[cov_matrix]])
+
+        # VaR do portfólio
+        portfolio_var = np.sqrt(np.dot(w, np.dot(cov_matrix, w)))
+        z = stats.norm.ppf(1 - confidence)
+
+        # VaR individual de cada ativo
+        individual_vars = {}
+        for i, t in enumerate(tickers):
+            individual_vars[t] = np.std(R[i]) * abs(z)
+
+        # VaR marginal (derivada parcial)
+        marginal_vars = np.dot(cov_matrix, w) / portfolio_var * abs(z)
+
+        # VaR componente = peso × VaR marginal
+        component_vars = w * marginal_vars
+
+        # Soma dos VaRs individuais (sem diversificação)
+        sum_individual = sum(weights[t] * individual_vars[t] for t in tickers)
+
+        # Benefício total de diversificação
+        total_diversification_benefit = sum_individual - portfolio_var * abs(z)
+
+        breakdown = []
+        for i, ticker in enumerate(tickers):
+            # Contribuição % ao risco total
+            risk_contribution = (component_vars[i] / (portfolio_var * abs(z))) * 100 if portfolio_var > 0 else 0
+
+            # Benefício individual de diversificação
+            undiversified = weights[ticker] * individual_vars[ticker]
+            diversified = component_vars[i]
+            benefit = undiversified - diversified
+
+            breakdown.append(VaRBreakdown(
+                ticker=ticker,
+                asset_name=asset_names.get(ticker, ticker),
+                weight_pct=round(weights[ticker] * 100, 1),
+                individual_var_pct=round(individual_vars[ticker] * 100, 2),
+                marginal_var_pct=round(marginal_vars[i] * 100, 2),
+                component_var_pct=round(component_vars[i] * 100, 2),
+                risk_contribution_pct=round(risk_contribution, 1),
+                diversification_benefit=round(benefit * 100, 2),
+            ))
+
+        return sorted(breakdown, key=lambda b: b.risk_contribution_pct, reverse=True)
+```
+
+---
+
+## 3. Monte Carlo Simulator (monte_carlo.py)
+
+```python
+import numpy as np
+from scipy.linalg import cholesky
+
+
+class MonteCarloSimulator:
+    """
+    Simula milhares de cenários futuros para a carteira
+    usando Geometric Brownian Motion com retornos correlacionados.
+
+    A correlação entre ativos é preservada via decomposição de Cholesky
+    da matriz de correlação.
+    """
+
+    def simulate(
+        self,
+        portfolio_value: float,
+        returns_matrix: dict[str, list[float]],
+        weights: dict[str, float],
+        config: MonteCarloConfig,
+    ) -> MonteCarloResult:
+
+        tickers = list(returns_matrix.keys())
+        n_assets = len(tickers)
+        w = np.array([weights[t] for t in tickers])
+        R = np.array([returns_matrix[t] for t in tickers])
+
+        # Parâmetros por ativo
+        means = np.mean(R, axis=1)        # Retorno médio diário
+        stds = np.std(R, axis=1)          # Volatilidade diária
+        corr_matrix = np.corrcoef(R)      # Matriz de correlação
+
+        # Corrige matriz de correlação (deve ser positive definite)
+        corr_matrix = self._nearest_positive_definite(corr_matrix)
+
+        # Decomposição de Cholesky para gerar retornos correlacionados
+        L = cholesky(corr_matrix, lower=True) if config.use_correlated_returns else np.eye(n_assets)
+
+        # Horizonte em dias úteis
+        trading_days = int(config.horizon_days * (252 / 365))
+
+        # ── Simulação ──
+        all_paths = np.zeros((config.num_simulations, trading_days + 1))
+        all_paths[:, 0] = portfolio_value
+
+        for sim in range(config.num_simulations):
+            portfolio_path = np.zeros(trading_days + 1)
+            portfolio_path[0] = portfolio_value
+
+            # Posições iniciais por ativo
+            asset_values = w * portfolio_value
+
+            for day in range(1, trading_days + 1):
+                # Gera retornos aleatórios correlacionados
+                Z = np.random.standard_normal(n_assets)
+                correlated_Z = L @ Z
+
+                # Retornos diários (GBM)
+                daily_returns = means + stds * correlated_Z
+
+                # Atualiza valores
+                asset_values = asset_values * (1 + daily_returns)
+                portfolio_path[day] = np.sum(asset_values)
+
+            all_paths[sim] = portfolio_path
+
+        # ── Resultados finais ──
+        final_values = all_paths[:, -1]
+
+        # Percentis
+        p5 = float(np.percentile(final_values, 5))
+        p25 = float(np.percentile(final_values, 25))
+        p50 = float(np.percentile(final_values, 50))
+        p75 = float(np.percentile(final_values, 75))
+        p95 = float(np.percentile(final_values, 95))
+
+        # Retornos
+        returns_final = (final_values - portfolio_value) / portfolio_value
+
+        # Probabilidades
+        prob_profit = float(np.mean(final_values > portfolio_value))
+        prob_loss_10 = float(np.mean(returns_final < -0.10))
+        prob_loss_20 = float(np.mean(returns_final < -0.20))
+        prob_gain_20 = float(np.mean(returns_final > 0.20))
+
+        # Fan chart (um ponto por semana)
+        fan_chart = []
+        weeks = trading_days // 5
+        for week in range(weeks + 1):
+            day_idx = min(week * 5, trading_days)
+            day_values = all_paths[:, day_idx]
+            fan_chart.append({
+                "day": day_idx,
+                "week": week,
+                "p5": round(float(np.percentile(day_values, 5)), 2),
+                "p25": round(float(np.percentile(day_values, 25)), 2),
+                "p50": round(float(np.percentile(day_values, 50)), 2),
+                "p75": round(float(np.percentile(day_values, 75)), 2),
+                "p95": round(float(np.percentile(day_values, 95)), 2),
+            })
+
+        # Interpretação
+        interpretation = (
+            f"Em {config.num_simulations:,} simulações para os próximos "
+            f"{config.horizon_days} dias:\n"
+            f"• Cenário mediano: R$ {p50:,.0f} ({((p50/portfolio_value)-1)*100:+.1f}%)\n"
+            f"• {prob_profit*100:.0f}% de chance de lucro\n"
+            f"• Pior cenário provável (5%): R$ {p5:,.0f} ({((p5/portfolio_value)-1)*100:+.1f}%)\n"
+            f"• Melhor cenário provável (95%): R$ {p95:,.0f} ({((p95/portfolio_value)-1)*100:+.1f}%)"
+        )
+
+        return MonteCarloResult(
+            config=config,
+            final_values=sorted(final_values.tolist()),
+            percentile_5=round(p5, 2),
+            percentile_25=round(p25, 2),
+            percentile_50=round(p50, 2),
+            percentile_75=round(p75, 2),
+            percentile_95=round(p95, 2),
+            return_percentile_5_pct=round(((p5 / portfolio_value) - 1) * 100, 2),
+            return_percentile_25_pct=round(((p25 / portfolio_value) - 1) * 100, 2),
+            return_percentile_50_pct=round(((p50 / portfolio_value) - 1) * 100, 2),
+            return_percentile_75_pct=round(((p75 / portfolio_value) - 1) * 100, 2),
+            return_percentile_95_pct=round(((p95 / portfolio_value) - 1) * 100, 2),
+            probability_profit=round(prob_profit * 100, 1),
+            probability_loss_10pct=round(prob_loss_10 * 100, 1),
+            probability_loss_20pct=round(prob_loss_20 * 100, 1),
+            probability_gain_20pct=round(prob_gain_20 * 100, 1),
+            fan_chart=fan_chart,
+            expected_return_pct=round(float(np.mean(returns_final)) * 100, 2),
+            expected_volatility_pct=round(float(np.std(returns_final)) * 100, 2),
+            worst_simulation_return_pct=round(float(np.min(returns_final)) * 100, 2),
+            best_simulation_return_pct=round(float(np.max(returns_final)) * 100, 2),
+            initial_value=portfolio_value,
+            horizon_days=config.horizon_days,
+            num_simulations=config.num_simulations,
+            interpretation=interpretation,
+        )
+
+    def _nearest_positive_definite(self, matrix: np.ndarray) -> np.ndarray:
+        """Garante que a matriz de correlação é positive definite."""
+        eigenvalues, eigenvectors = np.linalg.eigh(matrix)
+        eigenvalues = np.maximum(eigenvalues, 1e-8)
+        return eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
+```
+
+---
+
+## 4. Stress Tester (stress_tester.py)
+
+```python
+class StressTester:
+    """
+    Roda cenários de estresse predefinidos e customizados.
+    Estima o impacto na carteira usando as sensibilidades
+    dos ativos a fatores de risco (da Melhoria #3).
+    """
+
+    # ── Cenários Predefinidos ──
+
+    PREDEFINED_SCENARIOS: list[StressScenario] = [
+        StressScenario(
+            scenario_id="covid_crash",
+            name="Crash tipo COVID-19",
+            description="Queda abrupta de mercado similar a março de 2020. "
+                        "Ibovespa caiu 46%, S&P 500 caiu 34%, petróleo colapsou.",
+            severity=ScenarioSeverity.HISTORICAL,
+            factor_shocks={"PETROLEO": -65, "DOLAR": +30, "SELIC": -3, "RISCO_PAIS": +200},
+            index_shocks={"IBOV": -46, "SP500": -34},
+            historical_reference="COVID-19 Crash",
+            historical_date_range=("2020-02-19", "2020-03-23"),
+        ),
+        StressScenario(
+            scenario_id="selic_shock_up",
+            name="Choque de Juros: Selic a 16%",
+            description="Cenário de alta abrupta da Selic em resposta a inflação descontrolada. "
+                        "Impacto forte em FIIs, ações de crescimento e consumo.",
+            severity=ScenarioSeverity.SEVERE,
+            factor_shocks={"SELIC": +4, "INFLACAO_BR": +3, "RISCO_PAIS": +50, "CRESCIMENTO_PIB": -2},
+            index_shocks={"IBOV": -15},
+            historical_reference="Ciclo de alta 2021-2023",
+            historical_date_range=None,
+        ),
+        StressScenario(
+            scenario_id="oil_crash",
+            name="Colapso do Petróleo",
+            description="Preço do petróleo cai 40% por excesso de oferta global.",
+            severity=ScenarioSeverity.SEVERE,
+            factor_shocks={"PETROLEO": -40, "DOLAR": +10},
+            index_shocks={},
+            historical_reference="Oil crash 2014-2016",
+            historical_date_range=None,
+        ),
+        StressScenario(
+            scenario_id="crypto_winter",
+            name="Inverno Cripto",
+            description="Mercado cripto entra em bear market prolongado. "
+                        "Bitcoin cai 60%, altcoins caem 80%.",
+            severity=ScenarioSeverity.EXTREME,
+            factor_shocks={"CRIPTO_SENTIMENTO": -90},
+            index_shocks={"BTC": -60, "ETH": -75},
+            historical_reference="Crypto Winter 2022",
+            historical_date_range=("2022-04-01", "2022-11-21"),
+        ),
+        StressScenario(
+            scenario_id="real_depreciation",
+            name="Depreciação do Real",
+            description="Crise de confiança gera fuga de capital. "
+                        "Dólar salta para R$ 7+, risco-país dispara.",
+            severity=ScenarioSeverity.SEVERE,
+            factor_shocks={"DOLAR": +35, "RISCO_PAIS": +150, "SELIC": +3, "INFLACAO_BR": +4},
+            index_shocks={"IBOV": -20},
+            historical_reference=None,
+            historical_date_range=None,
+        ),
+        StressScenario(
+            scenario_id="fed_hawkish",
+            name="Fed Agressivo: Juros US a 7%",
+            description="Federal Reserve sobe juros agressivamente. "
+                        "Impacto global em ações de crescimento e mercados emergentes.",
+            severity=ScenarioSeverity.SEVERE,
+            factor_shocks={"JUROS_US": +3, "DOLAR": +15, "RISCO_PAIS": +80},
+            index_shocks={"SP500": -25, "IBOV": -18},
+            historical_reference=None,
+            historical_date_range=None,
+        ),
+        StressScenario(
+            scenario_id="mild_correction",
+            name="Correção Moderada",
+            description="Correção de mercado padrão de 10-15%.",
+            severity=ScenarioSeverity.MILD,
+            factor_shocks={"SELIC": +1, "RISCO_PAIS": +30},
+            index_shocks={"IBOV": -12, "SP500": -10},
+            historical_reference=None,
+            historical_date_range=None,
+        ),
+        StressScenario(
+            scenario_id="stagflation",
+            name="Estagflação Brasil",
+            description="Cenário de inflação alta com crescimento econômico estagnado. "
+                        "Pior dos mundos: juros altos sem perspectiva de corte.",
+            severity=ScenarioSeverity.EXTREME,
+            factor_shocks={
+                "SELIC": +5, "INFLACAO_BR": +6, "CRESCIMENTO_PIB": -3,
+                "RISCO_PAIS": +180, "DOLAR": +25,
+            },
+            index_shocks={"IBOV": -30},
+            historical_reference=None,
+            historical_date_range=None,
+        ),
+    ]
+
+    def run_all_scenarios(
+        self,
+        assets: list[dict],
+        asset_metadata: dict[str, "AssetMetadata"],
+        portfolio_value: float,
+    ) -> list[StressTestResult]:
+        """Roda todos os cenários predefinidos."""
+        results = []
+        for scenario in self.PREDEFINED_SCENARIOS:
+            result = self.run_scenario(scenario, assets, asset_metadata, portfolio_value)
+            results.append(result)
+        return sorted(results, key=lambda r: r.portfolio_impact_pct)
+
+    def run_scenario(
+        self,
+        scenario: StressScenario,
+        assets: list[dict],
+        asset_metadata: dict[str, "AssetMetadata"],
+        portfolio_value: float,
+    ) -> StressTestResult:
+        """
+        Estima impacto de um cenário de estresse na carteira.
+
+        Para cada ativo:
+        1. Busca sensibilidades a fatores (da Melhoria #3)
+        2. Calcula impacto = soma(sensibilidade × choque) para cada fator
+        3. Aplica choque de índice direto se definido
+        4. Combina os impactos
+        """
+        asset_impacts = []
+
+        for asset in assets:
+            ticker = asset["ticker"]
+            meta = asset_metadata.get(ticker)
+            current_value = asset["current_value"]
+
+            if not meta:
+                continue
+
+            # Impacto via fatores
+            factor_impact = 0.0
+            for factor_name, shock_pct in scenario.factor_shocks.items():
+                sensitivity = meta.factor_sensitivity.get(factor_name, 0)
+                factor_impact += sensitivity * (shock_pct / 100)
+
+            # Impacto via índice direto (se o ativo é do mesmo mercado)
+            index_impact = 0.0
+            if meta.geography.value == "Brasil" and "IBOV" in scenario.index_shocks:
+                # Beta implícito: usa sensibilidade ao crescimento como proxy
+                beta_proxy = meta.factor_sensitivity.get("CRESCIMENTO_PIB", 0.5)
+                index_impact = beta_proxy * (scenario.index_shocks["IBOV"] / 100)
+            elif meta.geography.value == "Estados Unidos" and "SP500" in scenario.index_shocks:
+                beta_proxy = meta.factor_sensitivity.get("CRESCIMENTO_PIB", 0.5)
+                index_impact = beta_proxy * (scenario.index_shocks["SP500"] / 100)
+
+            # Cripto: choque direto
+            if meta.asset_class == "CRIPTO":
+                for index_ticker, shock in scenario.index_shocks.items():
+                    if ticker.upper() == index_ticker.upper():
+                        index_impact = shock / 100
+
+            # Combina (pega o mais severo, não soma — evita double counting)
+            total_impact = min(factor_impact, index_impact) if factor_impact < 0 and index_impact < 0 else factor_impact + index_impact
+            total_impact = max(total_impact, -0.95)  # Cap em -95% (não pode perder mais que tudo)
+
+            impact_brl = current_value * total_impact
+            value_after = current_value + impact_brl
+
+            asset_impacts.append({
+                "ticker": ticker,
+                "name": meta.name,
+                "current_value": round(current_value, 2),
+                "impact_pct": round(total_impact * 100, 1),
+                "impact_brl": round(impact_brl, 2),
+                "value_after": round(max(value_after, 0), 2),
+            })
+
+        # Impacto total do portfólio
+        total_impact_brl = sum(a["impact_brl"] for a in asset_impacts)
+        total_impact_pct = (total_impact_brl / portfolio_value) * 100 if portfolio_value > 0 else 0
+        value_after = portfolio_value + total_impact_brl
+
+        # Top afetados e resilientes
+        sorted_by_impact = sorted(asset_impacts, key=lambda a: a["impact_pct"])
+        most_affected = [a["ticker"] for a in sorted_by_impact[:3]]
+        most_resilient = [a["ticker"] for a in sorted_by_impact[-3:]]
+
+        # Estimativa de recuperação
+        recovery = self._estimate_recovery(scenario.severity)
+
+        interpretation = (
+            f"No cenário \"{scenario.name}\", sua carteira sofreria uma perda estimada de "
+            f"R$ {abs(total_impact_brl):,.0f} ({total_impact_pct:+.1f}%), "
+            f"reduzindo o valor para R$ {value_after:,.0f}. "
+            f"Ativos mais afetados: {', '.join(most_affected[:3])}."
+        )
+        if recovery:
+            interpretation += f" Recuperação estimada: {recovery} dias baseado em eventos históricos similares."
+
+        return StressTestResult(
+            scenario=scenario,
+            portfolio_impact_pct=round(total_impact_pct, 1),
+            portfolio_impact_brl=round(total_impact_brl, 2),
+            portfolio_value_after=round(value_after, 2),
+            asset_impacts=asset_impacts,
+            most_affected=most_affected,
+            most_resilient=most_resilient,
+            recovery_estimate_days=recovery,
+            interpretation=interpretation,
+        )
+
+    def _estimate_recovery(self, severity: ScenarioSeverity) -> Optional[int]:
+        estimates = {
+            ScenarioSeverity.MILD: 45,
+            ScenarioSeverity.MODERATE: 90,
+            ScenarioSeverity.SEVERE: 180,
+            ScenarioSeverity.EXTREME: 365,
+            ScenarioSeverity.HISTORICAL: 240,
+        }
+        return estimates.get(severity)
+```
+
+---
+
+## 5. Risk Scorer e Profile Matcher (risk_scorer.py, risk_profile_matcher.py)
+
+```python
+class RiskScorer:
+    """Consolida todas as métricas em um score único de risco 0-100."""
+
+    def calculate(
+        self,
+        var_result: VaRResult,
+        monte_carlo: MonteCarloResult,
+        drawdown: DrawdownAnalysis,
+        risk_metrics: RiskMetrics,
+        diversification_score: float,
+    ) -> RiskScore:
+
+        # Componentes (cada um 0-100)
+        volatility_score = min(100, risk_metrics.annualized_volatility_pct * 3)
+        var_score = min(100, abs(var_result.parametric_var_30d_pct) * 5)
+        concentration_score = 100 - diversification_score
+        drawdown_score = min(100, abs(drawdown.max_drawdown_pct) * 3)
+        stress_score = min(100, monte_carlo.probability_loss_20pct * 4)
+
+        components = {
+            "volatility": round(volatility_score, 1),
+            "var": round(var_score, 1),
+            "concentration": round(concentration_score, 1),
+            "drawdown": round(drawdown_score, 1),
+            "stress": round(stress_score, 1),
+        }
+
+        overall = (
+            volatility_score * 0.25 +
+            var_score * 0.25 +
+            concentration_score * 0.15 +
+            drawdown_score * 0.20 +
+            stress_score * 0.15
+        )
+
+        grade = self._score_to_grade(overall)
+        warnings = self._generate_warnings(components, var_result, drawdown)
+        actions = self._generate_actions(components, grade)
+
+        summary = (
+            f"Risco da carteira classificado como {grade.value} "
+            f"(score {overall:.0f}/100). "
+        )
+        if overall > 70:
+            summary += "A carteira apresenta risco elevado que pode não ser adequado a todos os perfis."
+        elif overall > 40:
+            summary += "Nível de risco moderado, compatível com perfis moderados a agressivos."
+        else:
+            summary += "Nível de risco controlado, adequado para a maioria dos perfis."
+
+        return RiskScore(
+            overall_score=round(overall, 1),
+            grade=grade,
+            components=components,
+            profile_risk_limit=0,  # Preenchido pelo ProfileMatcher
+            is_within_profile=True,
+            excess_risk=0,
+            summary=summary,
+            warnings=warnings,
+            actions_recommended=actions,
+        )
+
+    def _score_to_grade(self, score: float) -> RiskGrade:
+        if score <= 15: return RiskGrade.VERY_LOW
+        if score <= 30: return RiskGrade.LOW
+        if score <= 50: return RiskGrade.MODERATE
+        if score <= 70: return RiskGrade.HIGH
+        if score <= 85: return RiskGrade.VERY_HIGH
+        return RiskGrade.EXTREME
+
+    def _generate_warnings(self, components, var_result, drawdown) -> list[str]:
+        warnings = []
+        if components["volatility"] > 70:
+            warnings.append(
+                f"Volatilidade anualizada muito alta. "
+                f"Oscilações diárias podem ser significativas."
+            )
+        if components["var"] > 60:
+            warnings.append(
+                f"VaR de 30 dias elevado: possibilidade de perda de "
+                f"R$ {abs(var_result.parametric_var_30d):,.0f} com 95% de confiança."
+            )
+        if drawdown.is_in_drawdown and drawdown.current_drawdown_pct < -10:
+            warnings.append(
+                f"Carteira em drawdown de {drawdown.current_drawdown_pct:.1f}% "
+                f"há {drawdown.current_drawdown_days} dias."
+            )
+        return warnings
+
+    def _generate_actions(self, components, grade) -> list[str]:
+        actions = []
+        if grade in (RiskGrade.HIGH, RiskGrade.VERY_HIGH, RiskGrade.EXTREME):
+            if components["concentration"] > 60:
+                actions.append("Diversifique a carteira — concentração é o maior fator de risco.")
+            if components["volatility"] > 60:
+                actions.append("Considere adicionar ativos de menor volatilidade (renda fixa, FIIs de recebíveis).")
+            actions.append("Revise se seu perfil de risco está alinhado com a carteira atual.")
+        return actions
+
+
+class RiskProfileMatcher:
+    """Verifica se o risco da carteira é adequado ao perfil do investidor."""
+
+    PROFILE_LIMITS = {
+        "CONSERVADOR": {
+            "max_volatility_annual": 12,
+            "max_var_30d_pct": 5,
+            "max_drawdown": 10,
+            "max_single_asset_pct": 20,
+            "max_risk_score": 35,
+        },
+        "MODERADO": {
+            "max_volatility_annual": 22,
+            "max_var_30d_pct": 12,
+            "max_drawdown": 20,
+            "max_single_asset_pct": 30,
+            "max_risk_score": 60,
+        },
+        "AGRESSIVO": {
+            "max_volatility_annual": 40,
+            "max_var_30d_pct": 25,
+            "max_drawdown": 35,
+            "max_single_asset_pct": 40,
+            "max_risk_score": 85,
+        },
+    }
+
+    def match(
+        self,
+        user_risk_profile: str,
+        risk_score: RiskScore,
+        risk_metrics: RiskMetrics,
+        var_result: VaRResult,
+        drawdown: DrawdownAnalysis,
+        max_single_asset_pct: float,
+    ) -> ProfileMatch:
+
+        limits = self.PROFILE_LIMITS.get(user_risk_profile, self.PROFILE_LIMITS["MODERADO"])
+
+        violations = []
+        actual_vol = risk_metrics.annualized_volatility_pct
+        actual_var = abs(var_result.parametric_var_30d_pct)
+        actual_dd = abs(drawdown.max_drawdown_pct)
+
+        if actual_vol > limits["max_volatility_annual"]:
+            violations.append(
+                f"Volatilidade de {actual_vol:.0f}% excede o limite de "
+                f"{limits['max_volatility_annual']}% para perfil {user_risk_profile}."
+            )
+        if actual_var > limits["max_var_30d_pct"]:
+            violations.append(
+                f"VaR de 30 dias de {actual_var:.1f}% excede o limite de "
+                f"{limits['max_var_30d_pct']}% para perfil {user_risk_profile}."
+            )
+        if actual_dd > limits["max_drawdown"]:
+            violations.append(
+                f"Drawdown máximo de {actual_dd:.1f}% excede o limite de "
+                f"{limits['max_drawdown']}% para perfil {user_risk_profile}."
+            )
+        if max_single_asset_pct > limits["max_single_asset_pct"]:
+            violations.append(
+                f"Ativo individual com {max_single_asset_pct:.0f}% da carteira excede "
+                f"o limite de {limits['max_single_asset_pct']}%."
+            )
+
+        is_adequate = len(violations) == 0
+        adequacy = max(0, 100 - len(violations) * 25)
+
+        suggestions = []
+        if not is_adequate:
+            suggestions.append(
+                f"Sua carteira apresenta risco acima do recomendado para o perfil {user_risk_profile}."
+            )
+            if actual_vol > limits["max_volatility_annual"]:
+                suggestions.append(
+                    "Reduza exposição a ativos voláteis (cripto, small caps) e aumente renda fixa."
+                )
+            if actual_dd > limits["max_drawdown"]:
+                suggestions.append(
+                    "Configure stop losses mais apertados para limitar drawdowns futuros."
+                )
+
+        # Atualiza o risk_score com os limites
+        risk_score.profile_risk_limit = limits["max_risk_score"]
+        risk_score.is_within_profile = risk_score.overall_score <= limits["max_risk_score"]
+        risk_score.excess_risk = max(0, risk_score.overall_score - limits["max_risk_score"])
+
+        return ProfileMatch(
+            user_risk_profile=user_risk_profile,
+            portfolio_risk_grade=risk_score.grade,
+            is_adequate=is_adequate,
+            adequacy_score=adequacy,
+            max_volatility_annual=limits["max_volatility_annual"],
+            actual_volatility_annual=round(actual_vol, 1),
+            max_var_30d_pct=limits["max_var_30d_pct"],
+            actual_var_30d_pct=round(actual_var, 1),
+            max_drawdown_acceptable=limits["max_drawdown"],
+            actual_max_drawdown=round(actual_dd, 1),
+            max_single_asset_pct=limits["max_single_asset_pct"],
+            actual_max_single_asset=round(max_single_asset_pct, 1),
+            violations=violations,
+            suggestions=suggestions,
+        )
+```
+
+---
+
+## 6. Endpoints da API
+
+```python
+# routers/risk.py
+
+@router.get("/portfolios/{portfolio_id}/risk-report")
+async def get_full_risk_report(
+    portfolio_id: UUID,
+    horizon_days: int = Query(180, ge=30, le=730),
+    confidence: float = Query(0.95, ge=0.90, le=0.99),
+    num_simulations: int = Query(10000, ge=1000, le=50000),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Gera relatório completo de risco: VaR, Monte Carlo, Stress Tests,
+    Drawdown, Métricas e Adequação ao Perfil.
+    Operação pesada — resultado é cacheado por 1 hora.
+    """
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/var")
+async def get_var(
+    portfolio_id: UUID,
+    confidence: float = Query(0.95),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna Value at Risk com decomposição por ativo."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/monte-carlo")
+async def get_monte_carlo(
+    portfolio_id: UUID,
+    horizon_days: int = Query(180),
+    num_simulations: int = Query(10000),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna simulação de Monte Carlo com fan chart."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/stress-tests")
+async def get_stress_tests(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Roda todos os cenários de estresse predefinidos."""
+    pass
+
+
+@router.post("/portfolios/{portfolio_id}/stress-tests/custom")
+async def run_custom_stress_test(
+    portfolio_id: UUID,
+    scenario: StressScenarioSchema,
+    current_user: User = Depends(get_current_user),
+):
+    """Roda um cenário de estresse customizado pelo usuário."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/risk-score")
+async def get_risk_score(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna score de risco consolidado com adequação ao perfil."""
+    pass
+
+
+@router.get("/portfolios/{portfolio_id}/drawdown")
+async def get_drawdown_analysis(
+    portfolio_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna análise detalhada de drawdowns."""
+    pass
+```
+
+---
+
+## 7. Prompt de UI — Página de Risco
+
+Adicionar ao prompt de design do frontend:
+
+### Página 7: Relatório de Risco
+
+**Header:**
+- Título "Relatório de Risco" em Fraunces 32px
+- Badge de adequação ao perfil ao lado:
+  - Verde: "Adequado ao perfil Moderado"
+  - Coral: "Acima do perfil Conservador — 2 violações"
+
+**Row de Métricas Hero (largura total, 5 cards):**
+- Risk Score (nota grande: "Alto" com cor) | VaR 30d (R$ e %) | Sharpe Ratio | Max Drawdown | Probabilidade de Lucro 6M
+- Cada card com label, valor em JetBrains Mono, e indicador visual de nível
+
+**Card "Value at Risk" (50%):**
+- Número grande: "R$ 8.430 (6,6%)" em JetBrains Mono
+- Barra horizontal mostrando a faixa: valor mínimo provável ← VaR ← valor atual
+- Toggle: 1 dia | 30 dias
+- Toggle: Paramétrico | Histórico
+- Sub-card "CVaR": "Se o VaR for ultrapassado, a perda média seria R$ 12.100"
+
+**Card "Decomposição do VaR" (50%):**
+- Bar chart horizontal: cada ativo = barra mostrando contribuição ao risco total
+- Cor proporcional à contribuição (mais risco = mais coral)
+- Tooltip com marginal VaR, component VaR e benefício de diversificação
+
+**Card "Monte Carlo — Simulação de Cenários" (largura total):**
+- Fan chart (gráfico de leque): eixo X = tempo (dias), eixo Y = valor do portfólio
+  - Faixa 5%-95%: área com opacidade muito baixa (8%)
+  - Faixa 25%-75%: área com opacidade média (15%)
+  - Linha mediana (50%): linha sólida accent
+  - Linha do valor inicial: linha horizontal tracejada cinza
+- Abaixo do gráfico: 4 cards inline com probabilidades:
+  - "72% chance de lucro" | "8% chance de perder >10%" | "2% chance de perder >20%" | "28% chance de ganhar >20%"
+
+**Card "Stress Tests" (largura total):**
+- Tabela de cenários, ordenada por impacto (pior primeiro):
+  - Colunas: Cenário | Severidade (badge) | Impacto % | Impacto R$ | Valor Restante | Recuperação Est.
+  - Barras inline na coluna "Impacto %" (visualização proporcional)
+  - Cores: vermelho escuro para impacto >30%, coral para >15%, âmbar para >5%
+  - Click na row expande: lista de ativos mais afetados e mais resilientes
+- Botão "Criar cenário customizado" no canto (abre modal com sliders para cada fator)
+
+**Card "Análise de Drawdown" (60%):**
+- Gráfico drawdown (area chart invertido, coral)
+- Anotação no pior drawdown: data, duração, % de queda
+- Se em drawdown atual: destaque com borda pulsante
+- Abaixo: tabela dos top 5 piores drawdowns históricos
+
+**Card "Adequação ao Perfil" (40%):**
+- Gauge visual: ponteiro no score da carteira, zona verde = dentro do perfil, zona coral = fora
+- Lista de verificação:
+  - ✅ Volatilidade: 18% (limite: 22%)
+  - ❌ VaR 30d: 14% (limite: 12%)
+  - ✅ Drawdown: 15% (limite: 20%)
+  - ✅ Concentração: 25% (limite: 30%)
+- Sugestões de ajuste se houver violações
+
+**Card "Métricas de Risco-Retorno" (largura total):**
+- Grid 4x2 de métricas, cada uma com:
+  - Label 11px cinza
+  - Valor JetBrains Mono 20px
+  - Indicador visual: bom (verde), neutro (cinza), ruim (coral)
+- Métricas: Sharpe | Sortino | Calmar | Treynor | Beta Ibov | Alpha | Skewness | Ulcer Index
+
+---
+
+## Resumo das Mudanças
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| VaR | Não existia | Paramétrico + Histórico + CVaR, com decomposição por ativo |
+| Monte Carlo | Não existia | 10.000 simulações com retornos correlacionados (Cholesky) |
+| Stress Tests | Não existia | 8 cenários predefinidos (COVID, Selic, petróleo, etc.) + custom |
+| Drawdown | Apenas max drawdown | Análise completa: top 5, probabilidades, duração, recuperação |
+| Risk Score | Não existia | Score consolidado 0-100 com grade e 5 componentes |
+| Adequação ao perfil | Não existia | Verificação automática com limites por perfil e lista de violações |
+| Métricas | Sharpe básico | Sharpe, Sortino, Calmar, Treynor, Alpha, Beta, Ulcer Index |
+| UI | Não existia | Página dedicada com fan chart, heatmaps, gauges |

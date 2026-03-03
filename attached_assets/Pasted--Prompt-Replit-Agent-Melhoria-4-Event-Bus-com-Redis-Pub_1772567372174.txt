@@ -1,0 +1,1537 @@
+# Prompt Replit Agent — Melhoria #4: Event Bus com Redis Pub/Sub + WebSocket
+
+> Este prompt ADICIONA uma camada de eventos em tempo real ao sistema existente.
+> Depende das Melhorias #1, #2 e #3 já implementadas.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+O sistema atual é 100% request-response: o frontend faz polling ou o usuário clica para atualizar. Isso é lento, ineficiente, e mata a experiência de um app de investimentos que deveria parecer "vivo". O mercado não espera — e a interface também não deveria.
+
+Este módulo implementa um **event bus centralizado** usando Redis Pub/Sub como backbone e WebSocket como canal de entrega para o frontend. Cada mudança relevante no sistema (preço atualizado, recomendação mudou, alerta disparado) vira um evento tipado que flui em tempo real até a UI.
+
+---
+
+## Arquitetura
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                        PRODUCERS                             │
+│                                                              │
+│  ┌─────────────┐  ┌──────────────┐  ┌─────────────────────┐ │
+│  │ Market Data  │  │ Recommendation│  │ Alert Checker       │ │
+│  │ Service      │  │ Engine        │  │ Service             │ │
+│  └──────┬───────┘  └──────┬───────┘  └──────────┬──────────┘ │
+│         │                 │                      │            │
+│         ▼                 ▼                      ▼            │
+│  ┌─────────────────────────────────────────────────────────┐ │
+│  │                   EVENT BUS (Redis Pub/Sub)              │ │
+│  │                                                          │ │
+│  │  Channels:                                               │ │
+│  │    events:prices:{portfolio_id}                          │ │
+│  │    events:recommendations:{portfolio_id}                 │ │
+│  │    events:alerts:{user_id}                               │ │
+│  │    events:portfolio:{portfolio_id}                       │ │
+│  │    events:system                                         │ │
+│  └──────────────────────┬──────────────────────────────────┘ │
+│                         │                                    │
+│                         ▼                                    │
+│  ┌─────────────────────────────────────────────────────────┐ │
+│  │              WEBSOCKET GATEWAY                           │ │
+│  │                                                          │ │
+│  │  - Autentica conexões via JWT                            │ │
+│  │  - Roteia eventos por user_id / portfolio_id             │ │
+│  │  - Heartbeat a cada 30s                                  │ │
+│  │  - Reconexão automática no frontend                      │ │
+│  └──────────────────────┬──────────────────────────────────┘ │
+│                         │                                    │
+│                         ▼                                    │
+│  ┌─────────────────────────────────────────────────────────┐ │
+│  │                    CONSUMERS (Frontend)                   │ │
+│  │                                                          │ │
+│  │  Dashboard ←── price updates, portfolio value             │ │
+│  │  Carteira  ←── asset prices, recommendations changed      │ │
+│  │  Alertas   ←── alert triggered, alert created             │ │
+│  │  Detalhe   ←── single asset price, indicator updates      │ │
+│  └─────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Estrutura de Arquivos
+
+```
+app/
+├── events/
+│   ├── __init__.py
+│   ├── event_types.py            # Todos os tipos de evento tipados
+│   ├── event_bus.py              # Publisher/Subscriber Redis Pub/Sub
+│   ├── event_store.py            # Persistência de eventos (audit log)
+│   ├── handlers/
+│   │   ├── __init__.py
+│   │   ├── price_handler.py      # Processa eventos de preço
+│   │   ├── recommendation_handler.py  # Processa mudanças de recomendação
+│   │   ├── alert_handler.py      # Processa alertas disparados
+│   │   ├── portfolio_handler.py  # Processa mudanças na carteira
+│   │   └── notification_dispatcher.py # Despacha notificações externas
+│   ├── producers/
+│   │   ├── __init__.py
+│   │   ├── price_producer.py     # Emite eventos de preço
+│   │   ├── recommendation_producer.py
+│   │   └── system_producer.py
+│   └── middleware/
+│       ├── __init__.py
+│       ├── deduplicator.py       # Evita eventos duplicados
+│       ├── rate_limiter.py       # Limita frequência por canal
+│       └── enricher.py           # Enriquece eventos com contexto
+├── websocket/
+│   ├── __init__.py
+│   ├── gateway.py                # WebSocket server principal
+│   ├── connection_manager.py     # Gerencia conexões ativas
+│   ├── auth.py                   # Autenticação WebSocket via JWT
+│   ├── room_manager.py           # Gerencia salas (por portfolio, por user)
+│   └── protocol.py               # Protocolo de mensagens cliente-servidor
+├── models/
+│   ├── event_log.py              # Modelo de banco para log de eventos
+```
+
+---
+
+## 1. Tipos de Evento (event_types.py)
+
+```python
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Optional
+from uuid import UUID, uuid4
+
+
+class EventType(str, Enum):
+    # ── Preços ──
+    PRICE_UPDATED = "price.updated"
+    PRICE_ALERT_THRESHOLD = "price.alert_threshold"
+    PRICE_SIGNIFICANT_CHANGE = "price.significant_change"
+
+    # ── Recomendações ──
+    RECOMMENDATION_CHANGED = "recommendation.changed"
+    RECOMMENDATION_CONFIDENCE_SHIFT = "recommendation.confidence_shift"
+    CIRCUIT_BREAKER_TRIGGERED = "recommendation.circuit_breaker"
+
+    # ── Alertas ──
+    ALERT_TRIGGERED = "alert.triggered"
+    ALERT_CREATED = "alert.created"
+    ALERT_DELETED = "alert.deleted"
+
+    # ── Portfólio ──
+    PORTFOLIO_VALUE_UPDATED = "portfolio.value_updated"
+    PORTFOLIO_ASSET_ADDED = "portfolio.asset_added"
+    PORTFOLIO_ASSET_REMOVED = "portfolio.asset_removed"
+    PORTFOLIO_TRANSACTION = "portfolio.transaction"
+    PORTFOLIO_DIVERSIFICATION_CHANGED = "portfolio.diversification_changed"
+
+    # ── Mercado ──
+    MARKET_OPEN = "market.open"
+    MARKET_CLOSE = "market.close"
+    MARKET_FEAR_GREED_UPDATE = "market.fear_greed"
+    MARKET_INDEX_SIGNIFICANT_MOVE = "market.index_move"
+
+    # ── Sistema ──
+    SYSTEM_ANALYSIS_STARTED = "system.analysis_started"
+    SYSTEM_ANALYSIS_COMPLETED = "system.analysis_completed"
+    SYSTEM_BACKTEST_COMPLETED = "system.backtest_completed"
+    SYSTEM_ERROR = "system.error"
+    SYSTEM_MAINTENANCE = "system.maintenance"
+
+
+class EventPriority(str, Enum):
+    LOW = "low"          # Atualizações de rotina
+    MEDIUM = "medium"    # Mudanças relevantes
+    HIGH = "high"        # Alertas disparados
+    CRITICAL = "critical"  # Circuit breakers, stop loss
+
+
+class EventScope(str, Enum):
+    USER = "user"             # Só para o dono
+    PORTFOLIO = "portfolio"   # Para quem vê aquele portfólio
+    BROADCAST = "broadcast"   # Para todos os usuários conectados
+
+
+@dataclass
+class Event:
+    """Evento base do sistema."""
+    event_id: str = field(default_factory=lambda: str(uuid4()))
+    event_type: EventType = EventType.SYSTEM_ERROR
+    timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+    priority: EventPriority = EventPriority.LOW
+    scope: EventScope = EventScope.USER
+
+    # Roteamento
+    user_id: Optional[str] = None
+    portfolio_id: Optional[str] = None
+
+    # Payload
+    data: dict = field(default_factory=dict)
+
+    # Metadados
+    source: str = ""           # Qual serviço gerou o evento
+    idempotency_key: str = ""  # Para deduplicação
+    ttl_seconds: int = 300     # Tempo de vida no event store (5min default)
+
+    def to_dict(self) -> dict:
+        return {
+            "event_id": self.event_id,
+            "event_type": self.event_type.value,
+            "timestamp": self.timestamp,
+            "priority": self.priority.value,
+            "scope": self.scope.value,
+            "user_id": self.user_id,
+            "portfolio_id": self.portfolio_id,
+            "data": self.data,
+            "source": self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Event":
+        return cls(
+            event_id=d.get("event_id", str(uuid4())),
+            event_type=EventType(d["event_type"]),
+            timestamp=d.get("timestamp", datetime.now().isoformat()),
+            priority=EventPriority(d.get("priority", "low")),
+            scope=EventScope(d.get("scope", "user")),
+            user_id=d.get("user_id"),
+            portfolio_id=d.get("portfolio_id"),
+            data=d.get("data", {}),
+            source=d.get("source", ""),
+        )
+
+
+# ── Eventos Específicos (factory functions) ──
+
+def price_updated_event(
+    ticker: str,
+    old_price: float,
+    new_price: float,
+    change_pct: float,
+    portfolio_id: str,
+    user_id: str,
+) -> Event:
+    priority = EventPriority.LOW
+    if abs(change_pct) >= 5:
+        priority = EventPriority.HIGH
+    elif abs(change_pct) >= 2:
+        priority = EventPriority.MEDIUM
+
+    return Event(
+        event_type=EventType.PRICE_UPDATED,
+        priority=priority,
+        scope=EventScope.PORTFOLIO,
+        user_id=user_id,
+        portfolio_id=portfolio_id,
+        source="market_data_service",
+        data={
+            "ticker": ticker,
+            "old_price": old_price,
+            "new_price": new_price,
+            "change_pct": round(change_pct, 2),
+            "direction": "up" if change_pct > 0 else "down",
+        },
+        idempotency_key=f"price:{ticker}:{new_price}",
+    )
+
+
+def recommendation_changed_event(
+    ticker: str,
+    old_recommendation: str,
+    new_recommendation: str,
+    old_score: float,
+    new_score: float,
+    reasons: list[str],
+    portfolio_id: str,
+    user_id: str,
+) -> Event:
+    return Event(
+        event_type=EventType.RECOMMENDATION_CHANGED,
+        priority=EventPriority.HIGH,
+        scope=EventScope.PORTFOLIO,
+        user_id=user_id,
+        portfolio_id=portfolio_id,
+        source="recommendation_engine",
+        data={
+            "ticker": ticker,
+            "old_recommendation": old_recommendation,
+            "new_recommendation": new_recommendation,
+            "old_score": old_score,
+            "new_score": new_score,
+            "reasons": reasons[:3],
+        },
+        idempotency_key=f"rec:{ticker}:{new_recommendation}:{new_score}",
+    )
+
+
+def circuit_breaker_event(
+    ticker: str,
+    rule_id: str,
+    forced_recommendation: str,
+    reason: str,
+    portfolio_id: str,
+    user_id: str,
+) -> Event:
+    return Event(
+        event_type=EventType.CIRCUIT_BREAKER_TRIGGERED,
+        priority=EventPriority.CRITICAL,
+        scope=EventScope.USER,
+        user_id=user_id,
+        portfolio_id=portfolio_id,
+        source="circuit_breakers",
+        data={
+            "ticker": ticker,
+            "rule_id": rule_id,
+            "forced_recommendation": forced_recommendation,
+            "reason": reason,
+        },
+    )
+
+
+def alert_triggered_event(
+    alert_id: str,
+    ticker: str,
+    condition: str,
+    current_value: float,
+    message: str,
+    user_id: str,
+) -> Event:
+    return Event(
+        event_type=EventType.ALERT_TRIGGERED,
+        priority=EventPriority.HIGH,
+        scope=EventScope.USER,
+        user_id=user_id,
+        source="alert_checker",
+        data={
+            "alert_id": alert_id,
+            "ticker": ticker,
+            "condition": condition,
+            "current_value": current_value,
+            "message": message,
+        },
+    )
+
+
+def portfolio_value_updated_event(
+    portfolio_id: str,
+    user_id: str,
+    total_value: float,
+    previous_value: float,
+    change_pct: float,
+    change_brl: float,
+) -> Event:
+    return Event(
+        event_type=EventType.PORTFOLIO_VALUE_UPDATED,
+        priority=EventPriority.LOW,
+        scope=EventScope.PORTFOLIO,
+        user_id=user_id,
+        portfolio_id=portfolio_id,
+        source="portfolio_service",
+        data={
+            "total_value": total_value,
+            "previous_value": previous_value,
+            "change_pct": round(change_pct, 2),
+            "change_brl": round(change_brl, 2),
+        },
+    )
+
+
+def market_index_move_event(
+    index_name: str,
+    change_pct: float,
+    current_value: float,
+) -> Event:
+    return Event(
+        event_type=EventType.MARKET_INDEX_SIGNIFICANT_MOVE,
+        priority=EventPriority.MEDIUM if abs(change_pct) < 3 else EventPriority.HIGH,
+        scope=EventScope.BROADCAST,
+        source="market_data_service",
+        data={
+            "index": index_name,
+            "change_pct": round(change_pct, 2),
+            "current_value": current_value,
+            "direction": "up" if change_pct > 0 else "down",
+        },
+    )
+```
+
+---
+
+## 2. Event Bus — Redis Pub/Sub (event_bus.py)
+
+```python
+import asyncio
+import json
+import logging
+from typing import Callable, Coroutine, Optional
+
+import redis.asyncio as aioredis
+
+logger = logging.getLogger(__name__)
+
+
+class EventBus:
+    """
+    Event bus centralizado usando Redis Pub/Sub.
+
+    Responsabilidades:
+    - Publicar eventos em canais nomeados
+    - Subscrever handlers a padrões de canais
+    - Garantir entrega at-least-once dentro do TTL
+    - Deduplicar eventos repetidos
+    """
+
+    def __init__(self, redis_url: str):
+        self.redis_url = redis_url
+        self._redis: Optional[aioredis.Redis] = None
+        self._pubsub: Optional[aioredis.client.PubSub] = None
+        self._handlers: dict[str, list[Callable]] = {}
+        self._running = False
+        self._dedup_ttl = 60  # Ignora eventos duplicados dentro de 60s
+
+    async def connect(self):
+        """Conecta ao Redis."""
+        self._redis = aioredis.from_url(
+            self.redis_url,
+            encoding="utf-8",
+            decode_responses=True,
+            max_connections=20,
+        )
+        self._pubsub = self._redis.pubsub()
+        logger.info("EventBus conectado ao Redis")
+
+    async def disconnect(self):
+        """Desconecta do Redis."""
+        self._running = False
+        if self._pubsub:
+            await self._pubsub.unsubscribe()
+            await self._pubsub.close()
+        if self._redis:
+            await self._redis.close()
+        logger.info("EventBus desconectado")
+
+    # ── Publishing ──
+
+    async def publish(self, event: Event):
+        """
+        Publica um evento no canal apropriado.
+        O canal é derivado automaticamente do tipo e escopo do evento.
+        """
+        if not self._redis:
+            raise ConnectionError("EventBus não conectado")
+
+        # Deduplicação
+        if event.idempotency_key:
+            dedup_key = f"dedup:{event.idempotency_key}"
+            already_sent = await self._redis.get(dedup_key)
+            if already_sent:
+                logger.debug(f"Evento duplicado ignorado: {event.idempotency_key}")
+                return
+            await self._redis.setex(dedup_key, self._dedup_ttl, "1")
+
+        # Determina canais
+        channels = self._resolve_channels(event)
+
+        # Serializa e publica
+        payload = json.dumps(event.to_dict(), ensure_ascii=False)
+
+        for channel in channels:
+            await self._redis.publish(channel, payload)
+            logger.debug(f"Evento publicado: {event.event_type.value} → {channel}")
+
+        # Persiste no event store (últimos N eventos por canal)
+        await self._store_event(event, channels)
+
+    def _resolve_channels(self, event: Event) -> list[str]:
+        """
+        Determina em quais canais Redis o evento deve ser publicado.
+
+        Estratégia de canais:
+        - events:user:{user_id}          → Eventos pessoais do usuário
+        - events:portfolio:{portfolio_id} → Eventos de uma carteira específica
+        - events:broadcast                → Eventos para todos
+        - events:type:{event_type}        → Canal por tipo (para handlers internos)
+        """
+        channels = []
+
+        # Canal por tipo (handlers internos sempre recebem)
+        channels.append(f"events:type:{event.event_type.value}")
+
+        # Canal por escopo
+        if event.scope == EventScope.USER and event.user_id:
+            channels.append(f"events:user:{event.user_id}")
+        elif event.scope == EventScope.PORTFOLIO and event.portfolio_id:
+            channels.append(f"events:portfolio:{event.portfolio_id}")
+            # Também envia para o usuário dono
+            if event.user_id:
+                channels.append(f"events:user:{event.user_id}")
+        elif event.scope == EventScope.BROADCAST:
+            channels.append("events:broadcast")
+
+        return channels
+
+    async def _store_event(self, event: Event, channels: list[str]):
+        """
+        Armazena evento em Redis list para replay/audit.
+        Mantém últimos 1000 eventos por canal.
+        """
+        payload = json.dumps(event.to_dict(), ensure_ascii=False)
+        for channel in channels:
+            store_key = f"store:{channel}"
+            await self._redis.lpush(store_key, payload)
+            await self._redis.ltrim(store_key, 0, 999)  # Mantém últimos 1000
+            if event.ttl_seconds:
+                await self._redis.expire(store_key, event.ttl_seconds * 10)
+
+    # ── Subscribing ──
+
+    async def subscribe(
+        self,
+        pattern: str,
+        handler: Callable[[Event], Coroutine],
+    ):
+        """
+        Registra um handler para um padrão de canal.
+        pattern: "events:type:price.*" ou "events:user:abc123"
+        """
+        if pattern not in self._handlers:
+            self._handlers[pattern] = []
+        self._handlers[pattern].append(handler)
+
+        if self._pubsub:
+            if "*" in pattern:
+                await self._pubsub.psubscribe(pattern)
+            else:
+                await self._pubsub.subscribe(pattern)
+
+        logger.info(f"Handler registrado: {pattern}")
+
+    async def start_consuming(self):
+        """
+        Loop principal de consumo de eventos.
+        Roda em background, despachando eventos para handlers.
+        """
+        if not self._pubsub:
+            raise ConnectionError("EventBus não conectado")
+
+        self._running = True
+        logger.info("EventBus consumindo eventos...")
+
+        while self._running:
+            try:
+                message = await self._pubsub.get_message(
+                    ignore_subscribe_messages=True,
+                    timeout=1.0,
+                )
+                if message and message["type"] in ("message", "pmessage"):
+                    await self._dispatch(message)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Erro no consumer loop: {e}")
+                await asyncio.sleep(1)
+
+    async def _dispatch(self, message: dict):
+        """Despacha mensagem para handlers registrados."""
+        try:
+            data = json.loads(message["data"])
+            event = Event.from_dict(data)
+
+            channel = message.get("channel", "")
+            pattern = message.get("pattern", channel)
+
+            handlers = self._handlers.get(pattern, [])
+            # Fallback: busca por canal exato
+            if not handlers:
+                handlers = self._handlers.get(channel, [])
+
+            for handler in handlers:
+                try:
+                    await handler(event)
+                except Exception as e:
+                    logger.error(
+                        f"Erro no handler para {event.event_type.value}: {e}"
+                    )
+
+        except json.JSONDecodeError:
+            logger.warning(f"Evento malformado recebido: {message['data'][:100]}")
+
+    # ── Replay ──
+
+    async def get_recent_events(
+        self,
+        channel: str,
+        count: int = 50,
+    ) -> list[Event]:
+        """
+        Retorna os últimos N eventos de um canal.
+        Útil para replay quando o frontend reconecta.
+        """
+        store_key = f"store:{channel}"
+        raw_events = await self._redis.lrange(store_key, 0, count - 1)
+        events = []
+        for raw in raw_events:
+            try:
+                data = json.loads(raw)
+                events.append(Event.from_dict(data))
+            except Exception:
+                continue
+        return events
+```
+
+---
+
+## 3. WebSocket Gateway (websocket/gateway.py)
+
+```python
+import asyncio
+import json
+import logging
+from datetime import datetime
+
+from fastapi import WebSocket, WebSocketDisconnect, Depends, Query
+from starlette.websockets import WebSocketState
+
+logger = logging.getLogger(__name__)
+
+
+class WebSocketGateway:
+    """
+    Gateway WebSocket que:
+    1. Autentica conexões via JWT (passado como query param)
+    2. Registra o cliente em "salas" (user, portfolios)
+    3. Escuta o EventBus e roteia eventos para clientes relevantes
+    4. Mantém heartbeat a cada 30s
+    5. Suporta reconexão com replay de eventos perdidos
+    """
+
+    def __init__(self, event_bus: "EventBus"):
+        self.event_bus = event_bus
+        self.connection_manager = ConnectionManager()
+
+    async def setup_routes(self, app):
+        """Registra o endpoint WebSocket no FastAPI."""
+
+        @app.websocket("/ws")
+        async def websocket_endpoint(
+            websocket: WebSocket,
+            token: str = Query(...),
+        ):
+            # 1. Autenticação
+            user = await self._authenticate(token)
+            if not user:
+                await websocket.close(code=4001, reason="Token inválido")
+                return
+
+            # 2. Aceita conexão
+            await websocket.accept()
+            connection = await self.connection_manager.connect(
+                websocket=websocket,
+                user_id=str(user.id),
+            )
+
+            logger.info(f"WebSocket conectado: user={user.id}")
+
+            try:
+                # 3. Envia eventos recentes (replay para reconexão)
+                await self._send_replay(connection)
+
+                # 4. Loop de escuta bidirecional
+                await asyncio.gather(
+                    self._listen_client(connection),
+                    self._heartbeat(connection),
+                )
+
+            except WebSocketDisconnect:
+                logger.info(f"WebSocket desconectado: user={user.id}")
+            except Exception as e:
+                logger.error(f"Erro WebSocket user={user.id}: {e}")
+            finally:
+                await self.connection_manager.disconnect(connection)
+
+    async def _authenticate(self, token: str):
+        """Valida JWT e retorna o usuário."""
+        try:
+            from app.services.auth import verify_token
+            payload = verify_token(token)
+            from app.models.user import User
+            # Busca user no banco
+            # user = await db.get(User, payload["sub"])
+            return payload  # Simplificado
+        except Exception:
+            return None
+
+    async def _send_replay(self, connection: "Connection"):
+        """
+        Ao reconectar, envia os eventos que o cliente pode ter perdido.
+        Busca eventos dos últimos 5 minutos do canal do usuário.
+        """
+        user_channel = f"events:user:{connection.user_id}"
+        recent = await self.event_bus.get_recent_events(user_channel, count=20)
+
+        # Filtra eventos mais recentes que a última conexão do cliente
+        last_seen = connection.last_event_timestamp
+        missed = [e for e in recent if e.timestamp > last_seen] if last_seen else recent[-5:]
+
+        if missed:
+            await connection.send({
+                "type": "replay",
+                "events": [e.to_dict() for e in missed],
+                "count": len(missed),
+            })
+
+    async def _listen_client(self, connection: "Connection"):
+        """
+        Escuta mensagens do cliente.
+        Protocolo:
+        - {"action": "subscribe", "channel": "portfolio:abc123"}
+        - {"action": "unsubscribe", "channel": "portfolio:abc123"}
+        - {"action": "ping"}
+        """
+        while True:
+            try:
+                raw = await connection.websocket.receive_text()
+                message = json.loads(raw)
+                action = message.get("action")
+
+                if action == "subscribe":
+                    channel = message.get("channel", "")
+                    await self.connection_manager.subscribe_to_room(
+                        connection, channel
+                    )
+                    await connection.send({
+                        "type": "subscribed",
+                        "channel": channel,
+                    })
+
+                elif action == "unsubscribe":
+                    channel = message.get("channel", "")
+                    await self.connection_manager.unsubscribe_from_room(
+                        connection, channel
+                    )
+
+                elif action == "ping":
+                    await connection.send({"type": "pong"})
+
+            except WebSocketDisconnect:
+                raise
+            except json.JSONDecodeError:
+                await connection.send({
+                    "type": "error",
+                    "message": "Mensagem inválida. Envie JSON.",
+                })
+            except Exception as e:
+                logger.error(f"Erro processando mensagem do cliente: {e}")
+
+    async def _heartbeat(self, connection: "Connection"):
+        """Envia heartbeat a cada 30s para manter a conexão viva."""
+        while True:
+            await asyncio.sleep(30)
+            try:
+                if connection.websocket.client_state == WebSocketState.CONNECTED:
+                    await connection.send({
+                        "type": "heartbeat",
+                        "timestamp": datetime.now().isoformat(),
+                        "server_time": datetime.now().strftime("%H:%M:%S"),
+                    })
+                else:
+                    break
+            except Exception:
+                break
+
+    # ── Bridge EventBus → WebSocket ──
+
+    async def setup_event_bridge(self):
+        """
+        Registra handlers no EventBus que repassam eventos para WebSockets.
+        Este é o ponto de conexão entre Redis Pub/Sub e WebSocket.
+        """
+
+        async def bridge_user_event(event: Event):
+            """Repassa eventos de usuário para o WebSocket correspondente."""
+            if event.user_id:
+                await self.connection_manager.send_to_user(
+                    event.user_id, event.to_dict()
+                )
+
+        async def bridge_portfolio_event(event: Event):
+            """Repassa eventos de portfólio para clientes inscritos."""
+            if event.portfolio_id:
+                room = f"portfolio:{event.portfolio_id}"
+                await self.connection_manager.send_to_room(
+                    room, event.to_dict()
+                )
+
+        async def bridge_broadcast_event(event: Event):
+            """Repassa eventos broadcast para todos os clientes."""
+            await self.connection_manager.broadcast(event.to_dict())
+
+        # Registra no EventBus
+        await self.event_bus.subscribe("events:user:*", bridge_user_event)
+        await self.event_bus.subscribe("events:portfolio:*", bridge_portfolio_event)
+        await self.event_bus.subscribe("events:broadcast", bridge_broadcast_event)
+```
+
+---
+
+## 4. Connection Manager (websocket/connection_manager.py)
+
+```python
+import asyncio
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+from fastapi import WebSocket
+from starlette.websockets import WebSocketState
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Connection:
+    """Representa uma conexão WebSocket ativa."""
+    connection_id: str
+    websocket: WebSocket
+    user_id: str
+    rooms: set = field(default_factory=set)
+    connected_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    last_event_timestamp: Optional[str] = None
+    message_count: int = 0
+
+    async def send(self, data: dict):
+        """Envia mensagem para este cliente."""
+        try:
+            if self.websocket.client_state == WebSocketState.CONNECTED:
+                await self.websocket.send_text(json.dumps(data, ensure_ascii=False))
+                self.message_count += 1
+        except Exception as e:
+            logger.warning(f"Falha ao enviar para {self.connection_id}: {e}")
+
+
+class ConnectionManager:
+    """
+    Gerencia todas as conexões WebSocket ativas.
+
+    Organiza em duas dimensões:
+    - Por user_id: para enviar eventos pessoais
+    - Por room: para enviar eventos de portfólio/broadcast
+    """
+
+    def __init__(self):
+        self._connections: dict[str, Connection] = {}
+        # connection_id → Connection
+        self._user_connections: dict[str, set[str]] = {}
+        # user_id → {connection_ids}
+        self._room_members: dict[str, set[str]] = {}
+        # room_name → {connection_ids}
+        self._lock = asyncio.Lock()
+
+    @property
+    def active_count(self) -> int:
+        return len(self._connections)
+
+    async def connect(self, websocket: WebSocket, user_id: str) -> Connection:
+        """Registra uma nova conexão."""
+        connection_id = f"{user_id}:{id(websocket)}"
+        connection = Connection(
+            connection_id=connection_id,
+            websocket=websocket,
+            user_id=user_id,
+        )
+
+        async with self._lock:
+            self._connections[connection_id] = connection
+
+            if user_id not in self._user_connections:
+                self._user_connections[user_id] = set()
+            self._user_connections[user_id].add(connection_id)
+
+            # Auto-subscribe na room do usuário
+            user_room = f"user:{user_id}"
+            await self._add_to_room(connection_id, user_room)
+
+        logger.info(
+            f"Conexão registrada: {connection_id} "
+            f"(total ativo: {self.active_count})"
+        )
+        return connection
+
+    async def disconnect(self, connection: Connection):
+        """Remove uma conexão."""
+        async with self._lock:
+            cid = connection.connection_id
+
+            # Remove de todas as rooms
+            for room in list(connection.rooms):
+                if room in self._room_members:
+                    self._room_members[room].discard(cid)
+                    if not self._room_members[room]:
+                        del self._room_members[room]
+
+            # Remove do índice de usuário
+            uid = connection.user_id
+            if uid in self._user_connections:
+                self._user_connections[uid].discard(cid)
+                if not self._user_connections[uid]:
+                    del self._user_connections[uid]
+
+            # Remove conexão
+            self._connections.pop(cid, None)
+
+        logger.info(
+            f"Conexão removida: {connection.connection_id} "
+            f"(total ativo: {self.active_count})"
+        )
+
+    async def subscribe_to_room(self, connection: Connection, room: str):
+        """Adiciona uma conexão a uma sala."""
+        async with self._lock:
+            await self._add_to_room(connection.connection_id, room)
+            connection.rooms.add(room)
+
+    async def unsubscribe_from_room(self, connection: Connection, room: str):
+        """Remove uma conexão de uma sala."""
+        async with self._lock:
+            if room in self._room_members:
+                self._room_members[room].discard(connection.connection_id)
+            connection.rooms.discard(room)
+
+    async def _add_to_room(self, connection_id: str, room: str):
+        if room not in self._room_members:
+            self._room_members[room] = set()
+        self._room_members[room].add(connection_id)
+
+    # ── Envio de Mensagens ──
+
+    async def send_to_user(self, user_id: str, data: dict):
+        """Envia para todas as conexões de um usuário."""
+        connection_ids = self._user_connections.get(user_id, set())
+        await self._send_to_connections(connection_ids, data)
+
+    async def send_to_room(self, room: str, data: dict):
+        """Envia para todos os membros de uma sala."""
+        connection_ids = self._room_members.get(room, set())
+        await self._send_to_connections(connection_ids, data)
+
+    async def broadcast(self, data: dict):
+        """Envia para TODOS os clientes conectados."""
+        await self._send_to_connections(set(self._connections.keys()), data)
+
+    async def _send_to_connections(self, connection_ids: set[str], data: dict):
+        """Envia mensagem para um conjunto de conexões em paralelo."""
+        tasks = []
+        dead_connections = []
+
+        for cid in connection_ids:
+            conn = self._connections.get(cid)
+            if conn:
+                try:
+                    if conn.websocket.client_state == WebSocketState.CONNECTED:
+                        tasks.append(conn.send(data))
+                    else:
+                        dead_connections.append(conn)
+                except Exception:
+                    dead_connections.append(conn)
+
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Limpa conexões mortas
+        for conn in dead_connections:
+            await self.disconnect(conn)
+
+    # ── Estatísticas ──
+
+    def get_stats(self) -> dict:
+        return {
+            "total_connections": self.active_count,
+            "total_users": len(self._user_connections),
+            "total_rooms": len(self._room_members),
+            "rooms": {
+                room: len(members)
+                for room, members in self._room_members.items()
+            },
+        }
+```
+
+---
+
+## 5. Middleware — Rate Limiter e Enricher
+
+### Rate Limiter (middleware/rate_limiter.py)
+
+```python
+class EventRateLimiter:
+    """
+    Limita a frequência de eventos por canal para não sobrecarregar o frontend.
+
+    Regras:
+    - price.updated: máximo 1 por ticker a cada 5 segundos
+    - portfolio.value_updated: máximo 1 a cada 10 segundos
+    - recommendation.changed: sem limite (sempre entrega)
+    - alert.triggered: sem limite (sempre entrega)
+    - market.*: máximo 1 a cada 30 segundos
+    """
+
+    LIMITS = {
+        "price.updated": 5,
+        "portfolio.value_updated": 10,
+        "market.fear_greed": 60,
+        "market.index_move": 30,
+    }
+
+    def __init__(self, redis: "aioredis.Redis"):
+        self.redis = redis
+
+    async def should_allow(self, event: Event) -> bool:
+        """Retorna True se o evento deve ser publicado."""
+        event_type = event.event_type.value
+        limit = self.LIMITS.get(event_type)
+
+        if not limit:
+            return True  # Sem limite para esse tipo
+
+        # Chave única por tipo + contexto
+        context = event.data.get("ticker", event.portfolio_id or event.user_id or "global")
+        rate_key = f"rate:{event_type}:{context}"
+
+        exists = await self.redis.get(rate_key)
+        if exists:
+            return False  # Ainda dentro do cooldown
+
+        await self.redis.setex(rate_key, limit, "1")
+        return True
+```
+
+### Enricher (middleware/enricher.py)
+
+```python
+class EventEnricher:
+    """
+    Enriquece eventos com informações de contexto antes de publicar.
+    Adiciona dados que o frontend precisa para renderizar sem chamadas extras.
+    """
+
+    async def enrich(self, event: Event) -> Event:
+        """Adiciona campos extras ao evento baseado no tipo."""
+
+        if event.event_type == EventType.PRICE_UPDATED:
+            # Adiciona nome do ativo e tipo
+            ticker = event.data.get("ticker", "")
+            event.data["asset_name"] = await self._get_asset_name(ticker)
+            event.data["asset_type"] = await self._get_asset_type(ticker)
+
+            # Calcula impacto no portfólio
+            if event.portfolio_id:
+                impact = await self._calculate_portfolio_impact(
+                    event.portfolio_id, ticker, event.data.get("change_pct", 0)
+                )
+                event.data["portfolio_impact_brl"] = impact
+
+        elif event.event_type == EventType.RECOMMENDATION_CHANGED:
+            # Adiciona contexto de urgência
+            old = event.data.get("old_recommendation", "")
+            new = event.data.get("new_recommendation", "")
+            if old == "MANTER" and new == "RETIRAR":
+                event.data["urgency"] = "high"
+                event.data["urgency_message"] = "Recomendação mudou para RETIRAR. Revise sua posição."
+            elif old == "RETIRAR" and new == "MANTER":
+                event.data["urgency"] = "positive"
+                event.data["urgency_message"] = "Condições melhoraram. Ativo voltou para MANTER."
+            else:
+                event.data["urgency"] = "info"
+
+        elif event.event_type == EventType.ALERT_TRIGGERED:
+            # Adiciona preço atual formatado
+            event.data["formatted_value"] = self._format_currency(
+                event.data.get("current_value", 0)
+            )
+
+        return event
+```
+
+---
+
+## 6. Integração com Serviços Existentes
+
+Os serviços existentes (Market Data, Recommendation Engine, Alert Checker) precisam emitir eventos. Adicionar chamadas ao EventBus nos pontos críticos:
+
+### Market Data Service — emitir eventos de preço
+
+```python
+# Em services/market_data.py — adicionar ao final de update_prices()
+
+async def update_prices(self, portfolio_id: str):
+    """Atualiza preços de todos os ativos (já existente). ADICIONAR emissão de eventos."""
+
+    for asset in assets:
+        old_price = asset.current_price
+        new_price = await self._fetch_current_price(asset.ticker)
+
+        if old_price and new_price and old_price != new_price:
+            change_pct = ((new_price - old_price) / old_price) * 100
+
+            asset.current_price = new_price
+            await db.commit()
+
+            # ═══ NOVO: Emitir evento ═══
+            event = price_updated_event(
+                ticker=asset.ticker,
+                old_price=old_price,
+                new_price=new_price,
+                change_pct=change_pct,
+                portfolio_id=str(portfolio_id),
+                user_id=str(portfolio.user_id),
+            )
+            await event_bus.publish(event)
+
+    # Atualiza valor total do portfólio
+    # ═══ NOVO: Emitir evento de valor do portfólio ═══
+    event = portfolio_value_updated_event(
+        portfolio_id=str(portfolio_id),
+        user_id=str(portfolio.user_id),
+        total_value=new_total,
+        previous_value=old_total,
+        change_pct=total_change_pct,
+        change_brl=new_total - old_total,
+    )
+    await event_bus.publish(event)
+```
+
+### Recommendation Engine — emitir eventos de mudança
+
+```python
+# Em services/recommendation_engine/engine.py — adicionar ao final de analyze()
+
+async def analyze(self, asset, user_risk, ...):
+    """Analisa ativo (já existente). ADICIONAR detecção de mudança."""
+
+    result = ...  # Análise existente
+
+    # ═══ NOVO: Detecta mudança de recomendação ═══
+    previous_rec = asset.last_recommendation
+    previous_score = asset.recommendation_confidence
+
+    if previous_rec and previous_rec != result.recommendation:
+        event = recommendation_changed_event(
+            ticker=asset.ticker,
+            old_recommendation=previous_rec,
+            new_recommendation=result.recommendation,
+            old_score=previous_score or 0,
+            new_score=result.final_score,
+            reasons=result.reasons,
+            portfolio_id=str(asset.portfolio_id),
+            user_id=str(portfolio.user_id),
+        )
+        await event_bus.publish(event)
+
+    if result.circuit_breaker_triggered:
+        event = circuit_breaker_event(
+            ticker=asset.ticker,
+            rule_id=result.circuit_breaker_triggered,
+            forced_recommendation=result.recommendation,
+            reason=result.reasons[0] if result.reasons else "",
+            portfolio_id=str(asset.portfolio_id),
+            user_id=str(portfolio.user_id),
+        )
+        await event_bus.publish(event)
+
+    return result
+```
+
+### Alert Checker — emitir eventos de alerta
+
+```python
+# Em tasks/monitoring.py — adicionar ao check_alerts()
+
+async def check_alerts(self):
+    """Verifica alertas (já existente). ADICIONAR emissão de eventos."""
+
+    for alert in triggered_alerts:
+        # ═══ NOVO: Emitir evento ═══
+        event = alert_triggered_event(
+            alert_id=str(alert.id),
+            ticker=alert.asset.ticker,
+            condition=str(alert.condition),
+            current_value=current_price,
+            message=alert.message,
+            user_id=str(alert.user_id),
+        )
+        await event_bus.publish(event)
+```
+
+---
+
+## 7. Inicialização no FastAPI (main.py)
+
+```python
+# Em app/main.py — adicionar setup do EventBus e WebSocket
+
+from app.events.event_bus import EventBus
+from app.websocket.gateway import WebSocketGateway
+from app.config import settings
+
+event_bus = EventBus(settings.REDIS_URL)
+ws_gateway = WebSocketGateway(event_bus)
+
+
+@app.on_event("startup")
+async def startup():
+    # Conecta EventBus
+    await event_bus.connect()
+
+    # Setup WebSocket gateway
+    await ws_gateway.setup_routes(app)
+    await ws_gateway.setup_event_bridge()
+
+    # Inicia consumer em background
+    asyncio.create_task(event_bus.start_consuming())
+
+    logger.info("EventBus e WebSocket inicializados")
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    await event_bus.disconnect()
+
+
+# Endpoint de estatísticas
+@app.get("/ws/stats")
+async def ws_stats():
+    return ws_gateway.connection_manager.get_stats()
+```
+
+---
+
+## 8. Frontend — Hook de WebSocket (use-websocket.ts)
+
+```typescript
+// hooks/use-websocket.ts
+
+import { useEffect, useRef, useCallback, useState } from 'react';
+
+interface WebSocketEvent {
+  event_id: string;
+  event_type: string;
+  timestamp: string;
+  priority: 'low' | 'medium' | 'high' | 'critical';
+  data: Record<string, any>;
+}
+
+interface UseWebSocketOptions {
+  token: string;
+  portfolioIds?: string[];
+  onPriceUpdate?: (data: WebSocketEvent) => void;
+  onRecommendationChanged?: (data: WebSocketEvent) => void;
+  onAlertTriggered?: (data: WebSocketEvent) => void;
+  onPortfolioValueUpdate?: (data: WebSocketEvent) => void;
+  onCircuitBreaker?: (data: WebSocketEvent) => void;
+  onMarketEvent?: (data: WebSocketEvent) => void;
+}
+
+export function useWebSocket(options: UseWebSocketOptions) {
+  const ws = useRef<WebSocket | null>(null);
+  const reconnectAttempts = useRef(0);
+  const maxReconnectAttempts = 10;
+  const [isConnected, setIsConnected] = useState(false);
+  const [lastEvent, setLastEvent] = useState<WebSocketEvent | null>(null);
+
+  const connect = useCallback(() => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${protocol}//${window.location.host}/ws?token=${options.token}`;
+
+    ws.current = new WebSocket(url);
+
+    ws.current.onopen = () => {
+      setIsConnected(true);
+      reconnectAttempts.current = 0;
+
+      // Subscribe to portfolio channels
+      options.portfolioIds?.forEach(id => {
+        ws.current?.send(JSON.stringify({
+          action: 'subscribe',
+          channel: `portfolio:${id}`,
+        }));
+      });
+    };
+
+    ws.current.onmessage = (event) => {
+      try {
+        const message = JSON.parse(event.data);
+
+        // Handle replay (batch of missed events)
+        if (message.type === 'replay') {
+          message.events.forEach((evt: WebSocketEvent) => {
+            routeEvent(evt);
+          });
+          return;
+        }
+
+        // Handle heartbeat
+        if (message.type === 'heartbeat') {
+          return;
+        }
+
+        // Route event to appropriate handler
+        routeEvent(message as WebSocketEvent);
+        setLastEvent(message);
+
+      } catch (e) {
+        console.error('WebSocket parse error:', e);
+      }
+    };
+
+    ws.current.onclose = (event) => {
+      setIsConnected(false);
+
+      // Reconnect with exponential backoff
+      if (reconnectAttempts.current < maxReconnectAttempts) {
+        const delay = Math.min(1000 * Math.pow(2, reconnectAttempts.current), 30000);
+        reconnectAttempts.current++;
+        setTimeout(connect, delay);
+      }
+    };
+
+    ws.current.onerror = () => {
+      ws.current?.close();
+    };
+  }, [options.token, options.portfolioIds]);
+
+  const routeEvent = useCallback((event: WebSocketEvent) => {
+    const type = event.event_type;
+
+    if (type.startsWith('price.') && options.onPriceUpdate) {
+      options.onPriceUpdate(event);
+    } else if (type === 'recommendation.changed' && options.onRecommendationChanged) {
+      options.onRecommendationChanged(event);
+    } else if (type === 'recommendation.circuit_breaker' && options.onCircuitBreaker) {
+      options.onCircuitBreaker(event);
+    } else if (type === 'alert.triggered' && options.onAlertTriggered) {
+      options.onAlertTriggered(event);
+    } else if (type === 'portfolio.value_updated' && options.onPortfolioValueUpdate) {
+      options.onPortfolioValueUpdate(event);
+    } else if (type.startsWith('market.') && options.onMarketEvent) {
+      options.onMarketEvent(event);
+    }
+  }, [options]);
+
+  // Connect on mount
+  useEffect(() => {
+    connect();
+    return () => {
+      ws.current?.close();
+    };
+  }, [connect]);
+
+  // Ping to keep alive
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (ws.current?.readyState === WebSocket.OPEN) {
+        ws.current.send(JSON.stringify({ action: 'ping' }));
+      }
+    }, 25000);
+    return () => clearInterval(interval);
+  }, []);
+
+  return {
+    isConnected,
+    lastEvent,
+  };
+}
+```
+
+### Uso no Dashboard (exemplo):
+
+```typescript
+// routes/dashboard.tsx
+
+export default function Dashboard() {
+  const [portfolioValue, setPortfolioValue] = useState(127430);
+  const [priceFlash, setPriceFlash] = useState<Record<string, 'up' | 'down' | null>>({});
+
+  const { isConnected } = useWebSocket({
+    token: authToken,
+    portfolioIds: [currentPortfolioId],
+
+    onPriceUpdate: (event) => {
+      const { ticker, new_price, direction } = event.data;
+      // Atualiza preço no state com flash animation
+      updateAssetPrice(ticker, new_price);
+      setPriceFlash(prev => ({ ...prev, [ticker]: direction }));
+      setTimeout(() => {
+        setPriceFlash(prev => ({ ...prev, [ticker]: null }));
+      }, 600);
+    },
+
+    onPortfolioValueUpdate: (event) => {
+      setPortfolioValue(event.data.total_value);
+    },
+
+    onRecommendationChanged: (event) => {
+      const { ticker, new_recommendation, urgency_message } = event.data;
+      // Mostra toast
+      toast({
+        type: event.data.urgency === 'high' ? 'warning' : 'info',
+        title: `${ticker}: ${new_recommendation}`,
+        message: urgency_message,
+      });
+      // Atualiza badge na tabela
+      updateAssetRecommendation(ticker, new_recommendation);
+    },
+
+    onCircuitBreaker: (event) => {
+      // Toast crítico (permanece até o usuário fechar)
+      toast({
+        type: 'error',
+        title: `Circuit Breaker: ${event.data.ticker}`,
+        message: event.data.reason,
+        duration: 0, // Não auto-dismiss
+      });
+    },
+
+    onAlertTriggered: (event) => {
+      toast({
+        type: 'warning',
+        title: `Alerta: ${event.data.ticker}`,
+        message: event.data.message,
+      });
+    },
+  });
+
+  return (
+    <div>
+      {/* Indicador de conexão */}
+      <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-400' : 'bg-red-400'}`} />
+      {/* ... resto do dashboard */}
+    </div>
+  );
+}
+```
+
+---
+
+## 9. Prompt de UI — Elementos de Tempo Real
+
+Adicionar ao prompt de design do frontend:
+
+### Indicador de Conexão WebSocket
+- Bolinha de 8px no canto superior direito da topbar, ao lado do avatar
+- Verde pulsante (`animate-pulse`) = conectado
+- Vermelho estático = desconectado
+- Hover mostra tooltip: "Dados em tempo real" ou "Reconectando..."
+
+### Flash de Preço nos Números
+- Quando um preço atualiza via WebSocket:
+  - Se subiu: fundo flash verde `rgba(52,211,153,0.15)` por 600ms, depois fade-out
+  - Se caiu: fundo flash coral `rgba(248,113,113,0.15)` por 600ms, depois fade-out
+  - O número faz transition suave para o novo valor (não pula)
+- Aplicar em: PriceDisplay, MetricCard, tabela de ativos, patrimônio do dashboard
+
+### Toast de Eventos Críticos
+- Circuit breaker: toast vermelho escuro, borda coral, ícone de alerta triangular, NÃO auto-dismiss
+- Recomendação mudou para RETIRAR: toast âmbar, auto-dismiss em 8s, botão "Ver detalhes"
+- Alerta disparado: toast default, auto-dismiss em 5s
+- Stack de toasts: máximo 3 visíveis, mais antigos saem com fade-up
+
+### Indicador de "Última Atualização"
+- No canto inferior de cada card de dados: texto cinza 10px "Atualizado há 2s"
+- Atualiza em tempo real conforme eventos chegam
+- Se > 5min sem atualização: texto muda para âmbar "Dados podem estar atrasados"
+
+---
+
+## 10. Modelo de Banco — Event Log
+
+```python
+# models/event_log.py
+
+class EventLog(Base):
+    __tablename__ = "event_log"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    event_id = Column(String, unique=True, nullable=False)
+    event_type = Column(String, nullable=False, index=True)
+    priority = Column(String, nullable=False)
+    scope = Column(String, nullable=False)
+    user_id = Column(UUID, ForeignKey("users.id"), nullable=True, index=True)
+    portfolio_id = Column(UUID, ForeignKey("portfolios.id"), nullable=True, index=True)
+    source = Column(String, nullable=False)
+    data = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=func.now(), index=True)
+
+    # Índice composto para queries frequentes
+    __table_args__ = (
+        Index("idx_event_user_type", "user_id", "event_type", "created_at"),
+        Index("idx_event_portfolio", "portfolio_id", "created_at"),
+    )
+```
+
+### Task de limpeza do event log:
+
+```python
+# tasks/maintenance.py
+
+@celery_app.task
+def cleanup_event_log():
+    """
+    Roda 1x por dia.
+    Remove eventos com mais de 30 dias.
+    Mantém eventos critical por 90 dias.
+    """
+    threshold_normal = datetime.now() - timedelta(days=30)
+    threshold_critical = datetime.now() - timedelta(days=90)
+
+    db.query(EventLog).filter(
+        EventLog.priority != "critical",
+        EventLog.created_at < threshold_normal,
+    ).delete()
+
+    db.query(EventLog).filter(
+        EventLog.priority == "critical",
+        EventLog.created_at < threshold_critical,
+    ).delete()
+
+    db.commit()
+```
+
+---
+
+## Variáveis de Ambiente Novas
+
+```
+# Adicionar ao .env
+REDIS_URL=redis://localhost:6379/0
+WS_HEARTBEAT_INTERVAL=30
+WS_MAX_CONNECTIONS_PER_USER=5
+EVENT_DEDUP_TTL=60
+EVENT_STORE_MAX_EVENTS=1000
+EVENT_LOG_RETENTION_DAYS=30
+```
+
+---
+
+## Resumo das Mudanças
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Atualização de dados | Polling manual ou refresh | Tempo real via WebSocket |
+| Latência de alertas | Verificação a cada 5 min (Celery) | Entrega instantânea quando detectado |
+| Notificação de mudança de recomendação | Só no relatório diário | Instantânea com toast na UI |
+| Circuit breakers | Detectados mas não comunicados em tempo real | Push imediato com prioridade CRITICAL |
+| Preços na UI | Estáticos até próximo refresh | Atualizando com flash animation |
+| Patrimônio total | Calculado sob demanda | Atualizado a cada mudança de preço |
+| Reconexão | Não aplicável | Automática com exponential backoff + replay |
+| Audit log | Não existia | Event log persistido com retenção configurável |
+| Rate limiting de eventos | Não existia | Por tipo de evento (price: 5s, portfolio: 10s) |
+| Deduplicação | Não existia | Por idempotency key com TTL de 60s |

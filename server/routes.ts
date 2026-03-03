@@ -9,6 +9,15 @@ import {
 } from "./auth";
 import { generateRecommendation } from "./recommendation";
 import {
+  eventBus,
+  getWsStats,
+  portfolioAssetAddedEvent,
+  portfolioAssetRemovedEvent,
+  recommendationChangedEvent,
+  circuitBreakerEvent,
+  systemAnalysisEvent,
+} from "./events";
+import {
   registerSchema,
   loginSchema,
   insertPortfolioSchema,
@@ -186,6 +195,16 @@ export async function registerRoutes(
       const data = insertAssetSchema.parse(req.body);
       const asset = await storage.addAsset(req.params.id, data);
       await recalcPortfolio(req.params.id);
+
+      eventBus.publish(portfolioAssetAddedEvent(
+        req.params.id,
+        (req as any).userId,
+        asset.ticker,
+        asset.assetType,
+        parseFloat(asset.quantity || "0"),
+        parseFloat(asset.averagePrice || "0")
+      ));
+
       res.status(201).json(asset);
     } catch (err: any) {
       res.status(400).json({ message: err.message || "Dados invalidos" });
@@ -231,6 +250,9 @@ export async function registerRoutes(
     const portfolioId = asset.portfolioId;
     await storage.deleteAsset(req.params.id);
     await recalcPortfolio(portfolioId);
+
+    eventBus.publish(portfolioAssetRemovedEvent(portfolioId, userId, asset.ticker));
+
     res.json({ message: "Ativo removido com sucesso" });
   });
 
@@ -306,8 +328,14 @@ export async function registerRoutes(
     }
     const user = await storage.getUser((req as any).userId);
     const assetsList = await storage.getAssetsByPortfolio(req.params.id);
+    const userId = (req as any).userId;
+
+    eventBus.publish(systemAnalysisEvent(req.params.id, userId, "started", assetsList.length));
+    const startMs = Date.now();
+
     const recommendations = [];
     for (const asset of assetsList) {
+      const oldRec = asset.lastRecommendation || "";
       const rec = generateRecommendation(asset, user?.riskProfile || "MODERADO");
       await storage.updateAsset(asset.id, {
         lastRecommendation: rec.recommendation.action,
@@ -315,8 +343,35 @@ export async function registerRoutes(
         recommendationReasons: rec.recommendation.reasons,
       });
       recommendations.push(rec);
+
+      if (oldRec && oldRec !== rec.recommendation.action) {
+        eventBus.publish(recommendationChangedEvent(
+          asset.ticker,
+          oldRec,
+          rec.recommendation.action,
+          0,
+          rec.recommendation.score,
+          rec.recommendation.reasons,
+          req.params.id,
+          userId
+        ));
+      }
+
+      if (rec.recommendation.circuitBreakerTriggered) {
+        eventBus.publish(circuitBreakerEvent(
+          asset.ticker,
+          rec.recommendation.circuitBreakerTriggered,
+          rec.recommendation.action,
+          `Circuit breaker ativado: ${rec.recommendation.circuitBreakerTriggered}`,
+          req.params.id,
+          userId
+        ));
+      }
     }
     await storage.updatePortfolio(req.params.id, { lastAnalyzedAt: new Date() });
+
+    eventBus.publish(systemAnalysisEvent(req.params.id, userId, "completed", assetsList.length, Date.now() - startMs));
+
     res.json({ message: "Analise concluida", recommendations });
   });
 
@@ -690,6 +745,10 @@ export async function registerRoutes(
     } catch (err: any) {
       res.status(500).json({ message: err.message || "Erro" });
     }
+  });
+
+  app.get("/api/v1/ws/stats", authMiddleware, async (_req, res) => {
+    res.json(getWsStats());
   });
 
   async function recalcPortfolio(portfolioId: string) {

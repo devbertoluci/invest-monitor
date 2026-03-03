@@ -165,3 +165,47 @@ Located in `server/portfolio-intelligence/`:
 - Single sector representative bonus: +6
 - Cluster redundancy penalty: -10 (worst half of correlated cluster)
 - Critical factor exposure penalty: -5
+
+## Real-Time Event System (Melhoria #4)
+Located in `server/events/`:
+- **event-types.ts** - EventType enum (21 event types), EventPriority, EventScope, AppEvent interface, factory functions for common events (priceUpdated, recommendationChanged, circuitBreaker, alertTriggered, portfolioValueUpdated, portfolioAssetAdded/Removed, systemAnalysis)
+- **event-bus.ts** - In-memory EventEmitter-based pub/sub bus with deduplication (60s TTL), rate limiting per event type, channel resolution (user/portfolio/broadcast/type), event storage (last 200 per channel)
+- **websocket-gateway.ts** - WebSocket server (ws library) on `/ws` path, JWT auth via query param, connection manager with rooms/channels, heartbeat (30s), event replay on reconnect, bidirectional protocol (subscribe/unsubscribe/ping)
+- **market-simulator.ts** - Simulated price updates every 15s with per-asset-class volatility (CRIPTO 1.5%, ACAO_BR 0.5%, FII 0.3%, etc.), updates DB prices and emits price.updated + portfolio.value_updated events
+- **index.ts** - Barrel exports
+
+### WebSocket Protocol
+- Connect: `ws://host/ws?token=<JWT>`
+- Server → Client messages: `connected`, `heartbeat`, `pong`, `replay`, `subscribed`, event objects (AppEvent)
+- Client → Server messages: `{ action: "subscribe", channel }`, `{ action: "unsubscribe", channel }`, `{ action: "ping" }`
+- Auto-reconnect with exponential backoff (1s → 30s max)
+
+### Event Types
+- `price.updated` - Asset price change (rate-limited 5s per ticker)
+- `price.significant_change` - Price move >2%
+- `recommendation.changed` - Recommendation action changed
+- `recommendation.circuit_breaker` - Circuit breaker triggered (CRITICAL priority)
+- `alert.triggered` - User alert condition met
+- `portfolio.value_updated` - Portfolio total value changed (rate-limited 10s)
+- `portfolio.asset_added/removed` - Asset added/removed
+- `system.analysis_started/completed` - Analyze endpoint events
+- `market.*` - Market-level events (rate-limited)
+
+### Event Producers (in routes.ts)
+- Asset creation → `portfolio.asset_added`
+- Asset deletion → `portfolio.asset_removed`
+- Analysis endpoint → `system.analysis_started/completed`, `recommendation.changed` (on change), `recommendation.circuit_breaker` (on trigger)
+- Market simulator → `price.updated`, `portfolio.value_updated`
+
+### Frontend Hooks
+- `client/src/hooks/use-websocket.ts` - Singleton WebSocket connection, `useWebSocket()` for status/subscribe/disconnect, `useWebSocketEvent(type, handler)` for event listeners
+- `client/src/hooks/use-price-flash.ts` - `usePriceFlash()` returns `getFlashClass(ticker)` for CSS animation classes
+- `client/src/components/terminal/connection-indicator.tsx` - Header indicator (green pulse=LIVE, amber=reconnecting, red=OFFLINE)
+- `client/src/components/terminal/event-toast-handler.tsx` - Toasts for critical events (circuit breaker: no auto-dismiss, rec change: 8s, alert: 5s)
+
+### CSS Animations
+- `price-flash-up` - 600ms green background flash
+- `price-flash-down` - 600ms red background flash
+
+### API Endpoints
+- `GET /api/v1/ws/stats` - WebSocket connection stats (authenticated)

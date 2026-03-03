@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useState, useCallback } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useParams, useLocation } from "wouter";
 import { authApiRequest } from "@/lib/auth";
 import { queryClient } from "@/lib/queryClient";
+import { usePriceFlash } from "@/hooks/use-price-flash";
+import { useWebSocketEvent, type WebSocketEvent } from "@/hooks/use-websocket";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -42,10 +44,12 @@ function AssetRow({
   asset,
   recommendation,
   onDelete,
+  flashClass,
 }: {
   asset: Asset;
   recommendation?: AssetRecommendation;
   onDelete: () => void;
+  flashClass?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const ret = parseFloat(asset.returnPct || "0");
@@ -55,7 +59,7 @@ function AssetRow({
   const avgPrice = parseFloat(asset.averagePrice || "0");
 
   return (
-    <div className="border-b border-border last:border-b-0" data-testid={`card-asset-${asset.ticker}`}>
+    <div className={`border-b border-border last:border-b-0 ${flashClass || ""}`} data-testid={`card-asset-${asset.ticker}`}>
       <div
         className="flex items-center gap-3 py-3 px-4 hover:bg-card/50 cursor-pointer transition-colors"
         onClick={() => setExpanded(!expanded)}
@@ -181,6 +185,14 @@ export default function PortfolioDetailPage() {
   const [activeTab, setActiveTab] = useState<"assets" | "risk">("assets");
 
   const portfolioId = params.id;
+  const { getFlashClass } = usePriceFlash();
+
+  const handlePriceEvent = useCallback((event: WebSocketEvent) => {
+    if (event.data.portfolioId === portfolioId || event.portfolioId === portfolioId) {
+      queryClient.invalidateQueries({ queryKey: ["/api/v1/portfolios", portfolioId, "summary"] });
+    }
+  }, [portfolioId]);
+  useWebSocketEvent("portfolio.value_updated", handlePriceEvent);
 
   const { data: portfolio, isLoading: loadingPortfolio } = useQuery({
     queryKey: ["/api/v1/portfolios", portfolioId, "summary"],
@@ -433,6 +445,7 @@ export default function PortfolioDetailPage() {
                   asset={asset}
                   recommendation={recMap.get(asset.ticker)}
                   onDelete={() => deleteAssetMutation.mutate(asset.id)}
+                  flashClass={getFlashClass(asset.ticker)}
                 />
               ))}
             </div>

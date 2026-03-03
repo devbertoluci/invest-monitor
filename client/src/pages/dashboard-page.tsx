@@ -1,6 +1,9 @@
+import { useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { authApiRequest } from "@/lib/auth";
 import { useAuth } from "@/hooks/use-auth";
+import { queryClient } from "@/lib/queryClient";
+import { useWebSocketEvent, type WebSocketEvent } from "@/hooks/use-websocket";
 import { formatCurrency, formatPercent, getGreeting, timeAgo } from "@/lib/formatters";
 import { MetricCard } from "@/components/terminal/metric-card";
 import { RecommendationBadge } from "@/components/terminal/recommendation-badge";
@@ -24,6 +27,11 @@ function generateSparklineData(): number[] {
 export default function DashboardPage() {
   const { user } = useAuth();
   const [, navigate] = useLocation();
+
+  const handlePortfolioUpdate = useCallback((_event: WebSocketEvent) => {
+    queryClient.invalidateQueries({ queryKey: ["/api/v1/dashboard"] });
+  }, []);
+  useWebSocketEvent("portfolio.value_updated", handlePortfolioUpdate);
 
   const { data, isLoading } = useQuery<DashboardData>({
     queryKey: ["/api/v1/dashboard"],

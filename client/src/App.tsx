@@ -7,6 +7,8 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/app-sidebar";
 import { ThemeProvider } from "@/components/theme-provider";
 import { CommandPalette } from "@/components/terminal/command-palette";
+import { ConnectionIndicator } from "@/components/terminal/connection-indicator";
+import { EventToastHandler } from "@/components/terminal/event-toast-handler";
 import { useAuth } from "@/hooks/use-auth";
 import NotFound from "@/pages/not-found";
 import AuthPage from "@/pages/auth-page";
@@ -61,7 +63,10 @@ function AuthenticatedLayout() {
               <SidebarTrigger data-testid="button-sidebar-toggle" />
               <Breadcrumb />
             </div>
-            <CommandPalette />
+            <div className="flex items-center gap-2">
+              <ConnectionIndicator />
+              <CommandPalette />
+            </div>
           </header>
           <main className="flex-1 overflow-y-auto">
             <Switch>
@@ -120,7 +125,12 @@ function AppRouter() {
     );
   }
 
-  return <AuthenticatedLayout />;
+  return (
+    <>
+      <EventToastHandler />
+      <AuthenticatedLayout />
+    </>
+  );
 }
 
 function App() {
