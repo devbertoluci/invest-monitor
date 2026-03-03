@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { eq, desc, asc } from "drizzle-orm";
+import { eq, desc, asc, and, gte, lte, sql } from "drizzle-orm";
 import {
   users,
   portfolios,
@@ -9,6 +9,8 @@ import {
   backtestRuns,
   backtestTrades,
   userRules,
+  taxRecords,
+  prejuizosAcumulados,
   type User,
   type InsertUser,
   type Portfolio,
@@ -23,6 +25,10 @@ import {
   type BacktestTrade,
   type UserRule,
   type InsertUserRule,
+  type TaxRecord,
+  type InsertTaxRecord,
+  type PrejuizoAcumulado,
+  type InsertPrejuizo,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -74,6 +80,13 @@ export interface IStorage {
   deleteUserRule(id: string): Promise<void>;
   toggleUserRule(id: string): Promise<UserRule | undefined>;
   updateRuleTrigger(id: string): Promise<void>;
+
+  createTaxRecord(data: InsertTaxRecord): Promise<TaxRecord>;
+  getTaxRecordsByUser(userId: string): Promise<TaxRecord[]>;
+  getTaxRecordsByMonth(userId: string, month: string): Promise<TaxRecord[]>;
+  updateTaxRecord(id: string, data: Partial<TaxRecord>): Promise<TaxRecord | undefined>;
+  getPrejuizosAcumulados(userId: string): Promise<PrejuizoAcumulado[]>;
+  upsertPrejuizoAcumulado(userId: string, tipo: string, saldo: number): Promise<PrejuizoAcumulado>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -353,6 +366,54 @@ export class DatabaseStorage implements IStorage {
         lastTriggeredAt: new Date(),
       })
       .where(eq(userRules.id, id));
+  }
+
+  async createTaxRecord(data: InsertTaxRecord): Promise<TaxRecord> {
+    const [record] = await db.insert(taxRecords).values(data).returning();
+    return record;
+  }
+
+  async getTaxRecordsByUser(userId: string): Promise<TaxRecord[]> {
+    return db.select().from(taxRecords).where(eq(taxRecords.userId, userId)).orderBy(desc(taxRecords.saleDate));
+  }
+
+  async getTaxRecordsByMonth(userId: string, month: string): Promise<TaxRecord[]> {
+    const [yearStr, monthStr] = month.split("-");
+    const startDate = new Date(parseInt(yearStr), parseInt(monthStr) - 1, 1);
+    const endDate = new Date(parseInt(yearStr), parseInt(monthStr), 0, 23, 59, 59);
+    return db.select().from(taxRecords).where(
+      and(
+        eq(taxRecords.userId, userId),
+        gte(taxRecords.saleDate, startDate),
+        lte(taxRecords.saleDate, endDate),
+      )
+    ).orderBy(desc(taxRecords.saleDate));
+  }
+
+  async updateTaxRecord(id: string, data: Partial<TaxRecord>): Promise<TaxRecord | undefined> {
+    const [record] = await db.update(taxRecords).set(data).where(eq(taxRecords.id, id)).returning();
+    return record;
+  }
+
+  async getPrejuizosAcumulados(userId: string): Promise<PrejuizoAcumulado[]> {
+    return db.select().from(prejuizosAcumulados).where(eq(prejuizosAcumulados.userId, userId));
+  }
+
+  async upsertPrejuizoAcumulado(userId: string, tipo: string, saldo: number): Promise<PrejuizoAcumulado> {
+    const existing = await db.select().from(prejuizosAcumulados).where(
+      and(eq(prejuizosAcumulados.userId, userId), eq(prejuizosAcumulados.tipo, tipo))
+    );
+    if (existing.length > 0) {
+      const [updated] = await db.update(prejuizosAcumulados)
+        .set({ saldo: saldo.toString(), updatedAt: new Date() })
+        .where(eq(prejuizosAcumulados.id, existing[0].id))
+        .returning();
+      return updated;
+    }
+    const [created] = await db.insert(prejuizosAcumulados)
+      .values({ userId, tipo, saldo: saldo.toString() })
+      .returning();
+    return created;
   }
 }
 

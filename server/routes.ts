@@ -42,6 +42,16 @@ import {
 } from "./risk-management";
 import { getMarketDataService } from "./market-data";
 import { rulesEngine, rulesIntegration, RULE_TEMPLATES } from "./rules-engine";
+import {
+  calculateTax,
+  buildSaleTransaction,
+  mapAssetTypeToTaxClass,
+  calculateDARFs,
+  generateOptimizationSuggestions,
+  enrichRecommendationWithTax,
+  TAX_DISCLAIMER,
+} from "./taxation";
+import type { MonthlyContext } from "./taxation";
 import type { RuleDefinition } from "./rules-engine/types";
 import { CONDITION_FIELDS, CONDITION_OPERATORS, ACTION_TYPES } from "./rules-engine/types";
 import { z } from "zod";
@@ -433,6 +443,42 @@ export async function registerRoutes(
         }
       } catch (err) {
         console.error(`[rules-engine] Error applying rules for ${asset.ticker}:`, err);
+      }
+
+      if (rec.recommendation.action === "RETIRAR" || rec.recommendation.action === "REBALANCEAR") {
+        try {
+          const now = new Date();
+          const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+          const taxCtx = await getMonthlyContextForUser(userId, month);
+          const holdingDays = asset.purchaseDate
+            ? Math.floor((Date.now() - new Date(asset.purchaseDate).getTime()) / 86400000)
+            : 0;
+          const taxImpact = enrichRecommendationWithTax({
+            ticker: asset.ticker,
+            assetType: asset.assetType,
+            quantity: parseFloat(asset.quantity || "0"),
+            currentPrice: parseFloat(asset.currentPrice || "0"),
+            averageCost: parseFloat(asset.averagePrice || "0"),
+            recommendation: rec.recommendation.action,
+            confidence: rec.recommendation.confidence,
+            holdingDays,
+            monthlyContext: taxCtx,
+          });
+          (rec as any).taxImpact = taxImpact;
+          if (taxImpact.taxChangesDecision) {
+            rec.recommendation.action = taxImpact.taxAdjustedRecommendation;
+            rec.recommendation.reasons.unshift(taxImpact.taxReasoning);
+          } else {
+            rec.recommendation.reasons.push(
+              `Impacto fiscal: IR estimado de R$ ${taxImpact.estimatedTax.toFixed(2)} (${taxImpact.effectiveTaxRate.toFixed(1)}%). Lucro liquido pos-IR: R$ ${taxImpact.netProfitBrl.toFixed(2)} (${taxImpact.netReturnPct.toFixed(1)}%).`
+            );
+          }
+          if (taxImpact.optimizationSuggestion) {
+            rec.recommendation.reasons.push(taxImpact.optimizationSuggestion);
+          }
+        } catch (err) {
+          console.error(`[taxation] Error enriching recommendation for ${asset.ticker}:`, err);
+        }
       }
 
       await storage.updateAsset(asset.id, {
@@ -1243,6 +1289,437 @@ export async function registerRoutes(
         triggered: results.filter((r) => r.triggered).length,
         results,
       });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  async function getMonthlyContextForUser(userId: string, month: string): Promise<MonthlyContext> {
+    const records = await storage.getTaxRecordsByMonth(userId, month);
+    const prejuizos = await storage.getPrejuizosAcumulados(userId);
+
+    const getPrejuizo = (tipo: string) => {
+      const p = prejuizos.find(pr => pr.tipo === tipo);
+      return p ? parseFloat(p.saldo || "0") : 0;
+    };
+
+    let totalVendasAcoes = 0, totalVendasCripto = 0, totalVendasAcoesUs = 0;
+    for (const r of records) {
+      const val = parseFloat(r.totalSaleValue || "0");
+      if (r.assetClass === "acoes_br") totalVendasAcoes += val;
+      else if (r.assetClass === "cripto") totalVendasCripto += val;
+      else if (r.assetClass === "acoes_us" || r.assetClass === "bdr") totalVendasAcoesUs += val;
+    }
+
+    return {
+      totalVendasAcoes,
+      totalVendasCripto,
+      totalVendasAcoesUs,
+      prejuizoSwing: getPrejuizo("swing_trade"),
+      prejuizoDay: getPrejuizo("day_trade"),
+      prejuizoFii: getPrejuizo("fii"),
+      prejuizoCripto: getPrejuizo("cripto"),
+    };
+  }
+
+  app.get("/api/v1/tax/simulate-sale", authMiddleware, async (req, res) => {
+    try {
+      const { ticker, quantity, salePrice } = req.query;
+      if (!ticker || !quantity) {
+        return res.status(400).json({ message: "ticker e quantity sao obrigatorios" });
+      }
+      const userId = req.userId!;
+      const allAssets = await storage.getAllAssets();
+      const userPortfolios = await storage.getPortfoliosByUser(userId);
+      const portfolioIds = new Set(userPortfolios.map(p => p.id));
+      const asset = allAssets.find(a => a.ticker === ticker && portfolioIds.has(a.portfolioId));
+
+      if (!asset) {
+        return res.status(404).json({ message: "Ativo nao encontrado na sua carteira" });
+      }
+
+      const qty = parseFloat(quantity as string);
+      const price = salePrice ? parseFloat(salePrice as string) : parseFloat(asset.currentPrice || "0");
+      const avgCost = parseFloat(asset.averagePrice || "0");
+      const taxClass = mapAssetTypeToTaxClass(asset.assetType);
+
+      const now = new Date();
+      const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const ctx = await getMonthlyContextForUser(userId, month);
+
+      if (taxClass === "acoes_br") ctx.totalVendasAcoes += qty * price;
+      else if (taxClass === "cripto") ctx.totalVendasCripto += qty * price;
+      else if (taxClass === "acoes_us" || taxClass === "bdr") ctx.totalVendasAcoesUs += qty * price;
+
+      const holdingDays = asset.purchaseDate
+        ? Math.floor((Date.now() - new Date(asset.purchaseDate).getTime()) / 86400000)
+        : 0;
+
+      const sale = buildSaleTransaction({
+        ticker: asset.ticker,
+        assetClass: taxClass,
+        quantity: qty,
+        salePrice: price,
+        averageCost: avgCost,
+        holdingDays,
+      });
+
+      const result = calculateTax(sale, ctx);
+      res.json({ ...result, disclaimer: TAX_DISCLAIMER });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/tax/monthly-summary/current", authMiddleware, async (req, res) => {
+    try {
+      const now = new Date();
+      const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const userId = req.userId!;
+      const records = await storage.getTaxRecordsByMonth(userId, month);
+      const ctx = await getMonthlyContextForUser(userId, month);
+
+      let totalImpostoMes = 0, totalLucroLiquido = 0;
+      const taxResults: any[] = [];
+
+      for (const r of records) {
+        totalImpostoMes += parseFloat(r.impostoAPagar || "0");
+        totalLucroLiquido += parseFloat(r.netProfit || "0") - parseFloat(r.impostoAPagar || "0");
+      }
+
+      const darfs = calculateDARFs(month, records.map(r => ({
+        transaction: { assetClass: r.assetClass, totalSaleValue: parseFloat(r.totalSaleValue || "0"), netProfit: parseFloat(r.netProfit || "0") } as any,
+        isExempt: r.isExempt || false,
+        impostoAPagar: parseFloat(r.impostoAPagar || "0"),
+        prejuizoCompensado: 0,
+        prejuizoRestanteApos: 0,
+        lucroTributavel: 0,
+        aliquota: 0,
+        impostoDevido: 0,
+        irrfRetido: 0,
+        lucroLiquidoPosImposto: 0,
+        effectiveTaxRate: 0,
+        interpretation: "",
+      })));
+
+      res.json({
+        month,
+        totalVendasAcoes: ctx.totalVendasAcoes,
+        totalVendasCripto: ctx.totalVendasCripto,
+        totalVendasAcoesUs: ctx.totalVendasAcoesUs,
+        totalVendasFii: records.filter(r => r.assetClass === "fii").reduce((s, r) => s + parseFloat(r.totalSaleValue || "0"), 0),
+        totalVendasEtf: records.filter(r => r.assetClass?.startsWith("etf")).reduce((s, r) => s + parseFloat(r.totalSaleValue || "0"), 0),
+        isencaoAcoesAplicada: ctx.totalVendasAcoes <= 20000,
+        isencaoCriptoAplicada: ctx.totalVendasCripto <= 35000,
+        darfs,
+        totalImpostoMes,
+        totalLucroLiquido,
+        records,
+        prejuizos: {
+          swing_trade: ctx.prejuizoSwing,
+          day_trade: ctx.prejuizoDay,
+          fii: ctx.prejuizoFii,
+          cripto: ctx.prejuizoCripto,
+        },
+        disclaimer: TAX_DISCLAIMER,
+      });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/tax/monthly-summary/:month", authMiddleware, async (req, res) => {
+    try {
+      const { month } = req.params;
+      if (!/^\d{4}-\d{2}$/.test(month)) {
+        return res.status(400).json({ message: "Formato de mes invalido. Use AAAA-MM." });
+      }
+      const userId = req.userId!;
+      const records = await storage.getTaxRecordsByMonth(userId, month);
+      const ctx = await getMonthlyContextForUser(userId, month);
+
+      let totalImpostoMes = 0, totalLucroLiquido = 0;
+      for (const r of records) {
+        totalImpostoMes += parseFloat(r.impostoAPagar || "0");
+        totalLucroLiquido += parseFloat(r.netProfit || "0") - parseFloat(r.impostoAPagar || "0");
+      }
+
+      const darfs = calculateDARFs(month, records.map(r => ({
+        transaction: { assetClass: r.assetClass, totalSaleValue: parseFloat(r.totalSaleValue || "0"), netProfit: parseFloat(r.netProfit || "0") } as any,
+        isExempt: r.isExempt || false,
+        impostoAPagar: parseFloat(r.impostoAPagar || "0"),
+        prejuizoCompensado: 0, prejuizoRestanteApos: 0, lucroTributavel: 0, aliquota: 0, impostoDevido: 0, irrfRetido: 0, lucroLiquidoPosImposto: 0, effectiveTaxRate: 0, interpretation: "",
+      })));
+
+      res.json({
+        month,
+        totalVendasAcoes: ctx.totalVendasAcoes,
+        totalVendasCripto: ctx.totalVendasCripto,
+        totalVendasAcoesUs: ctx.totalVendasAcoesUs,
+        totalVendasFii: records.filter(r => r.assetClass === "fii").reduce((s, r) => s + parseFloat(r.totalSaleValue || "0"), 0),
+        totalVendasEtf: records.filter(r => r.assetClass?.startsWith("etf")).reduce((s, r) => s + parseFloat(r.totalSaleValue || "0"), 0),
+        isencaoAcoesAplicada: ctx.totalVendasAcoes <= 20000,
+        isencaoCriptoAplicada: ctx.totalVendasCripto <= 35000,
+        darfs,
+        totalImpostoMes,
+        totalLucroLiquido,
+        records,
+        disclaimer: TAX_DISCLAIMER,
+      });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/tax/prejuizo-acumulado", authMiddleware, async (req, res) => {
+    try {
+      const prejuizos = await storage.getPrejuizosAcumulados(req.userId!);
+      const tipos = ["swing_trade", "day_trade", "fii", "cripto"];
+      const labels: Record<string, string> = {
+        swing_trade: "Swing Trade",
+        day_trade: "Day Trade",
+        fii: "FIIs",
+        cripto: "Cripto",
+      };
+
+      const result = tipos.map(tipo => {
+        const p = prejuizos.find(pr => pr.tipo === tipo);
+        return {
+          tipo,
+          label: labels[tipo] || tipo,
+          saldo: p ? parseFloat(p.saldo || "0") : 0,
+        };
+      });
+
+      res.json({ prejuizos: result, disclaimer: TAX_DISCLAIMER });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/tax/darf/:month", authMiddleware, async (req, res) => {
+    try {
+      const { month } = req.params;
+      if (!/^\d{4}-\d{2}$/.test(month)) {
+        return res.status(400).json({ message: "Formato invalido. Use AAAA-MM." });
+      }
+      const records = await storage.getTaxRecordsByMonth(req.userId!, month);
+
+      const darfs = calculateDARFs(month, records.map(r => ({
+        transaction: { assetClass: r.assetClass, totalSaleValue: parseFloat(r.totalSaleValue || "0"), netProfit: parseFloat(r.netProfit || "0") } as any,
+        isExempt: r.isExempt || false,
+        impostoAPagar: parseFloat(r.impostoAPagar || "0"),
+        prejuizoCompensado: 0, prejuizoRestanteApos: 0, lucroTributavel: 0, aliquota: 0, impostoDevido: 0, irrfRetido: 0, lucroLiquidoPosImposto: 0, effectiveTaxRate: 0, interpretation: "",
+      })));
+
+      res.json({ month, darfs, disclaimer: TAX_DISCLAIMER });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/tax/optimization-suggestions", authMiddleware, async (req, res) => {
+    try {
+      const userId = req.userId!;
+      const now = new Date();
+      const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const ctx = await getMonthlyContextForUser(userId, month);
+      const records = await storage.getTaxRecordsByMonth(userId, month);
+
+      const allAssets = await storage.getAllAssets();
+      const userPortfolios = await storage.getPortfoliosByUser(userId);
+      const portfolioIds = new Set(userPortfolios.map(p => p.id));
+      const userAssets = allAssets.filter(a => portfolioIds.has(a.portfolioId));
+
+      const suggestions = generateOptimizationSuggestions({
+        totalVendasAcoesMes: ctx.totalVendasAcoes,
+        totalVendasCriptoMes: ctx.totalVendasCripto,
+        taxResults: records.map(r => ({
+          transaction: { assetClass: r.assetClass, netProfit: parseFloat(r.netProfit || "0"), totalSaleValue: parseFloat(r.totalSaleValue || "0") } as any,
+          isExempt: r.isExempt || false,
+          impostoAPagar: parseFloat(r.impostoAPagar || "0"),
+          prejuizoCompensado: 0, prejuizoRestanteApos: 0, lucroTributavel: 0, aliquota: 0, impostoDevido: 0, irrfRetido: 0, lucroLiquidoPosImposto: 0, effectiveTaxRate: 0, interpretation: "",
+        })),
+        assets: userAssets.map(a => ({
+          ticker: a.ticker,
+          assetType: a.assetType,
+          returnPct: parseFloat(a.returnPct || "0"),
+          currentValue: parseFloat(a.currentValue || "0"),
+          holdingDays: a.purchaseDate ? Math.floor((Date.now() - new Date(a.purchaseDate).getTime()) / 86400000) : 0,
+        })),
+        prejuizoSwing: ctx.prejuizoSwing,
+        prejuizoFii: ctx.prejuizoFii,
+        prejuizoCripto: ctx.prejuizoCripto,
+      });
+
+      res.json({ suggestions, disclaimer: TAX_DISCLAIMER });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.get("/api/v1/tax/year-summary/:year", authMiddleware, async (req, res) => {
+    try {
+      const year = parseInt(req.params.year);
+      if (isNaN(year) || year < 2020 || year > 2030) {
+        return res.status(400).json({ message: "Ano invalido" });
+      }
+      const userId = req.userId!;
+      const allRecords = await storage.getTaxRecordsByUser(userId);
+      const yearRecords = allRecords.filter(r => {
+        const d = new Date(r.saleDate);
+        return d.getFullYear() === year;
+      });
+
+      const byMonth: Record<string, { vendas: number; lucroTributavel: number; irPago: number; darfPaid: boolean }> = {};
+      for (let m = 1; m <= 12; m++) {
+        const key = `${year}-${String(m).padStart(2, "0")}`;
+        byMonth[key] = { vendas: 0, lucroTributavel: 0, irPago: 0, darfPaid: true };
+      }
+
+      let totalVendas = 0, totalLucroTributavel = 0, totalIrPago = 0;
+      for (const r of yearRecords) {
+        const d = new Date(r.saleDate);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+        const val = parseFloat(r.totalSaleValue || "0");
+        const lt = parseFloat(r.lucroTributavel || "0");
+        const ir = parseFloat(r.impostoAPagar || "0");
+        if (byMonth[key]) {
+          byMonth[key].vendas += val;
+          byMonth[key].lucroTributavel += lt;
+          byMonth[key].irPago += ir;
+          if (!r.darfPaid && ir > 0) byMonth[key].darfPaid = false;
+        }
+        totalVendas += val;
+        totalLucroTributavel += lt;
+        totalIrPago += ir;
+      }
+
+      res.json({
+        year,
+        months: Object.entries(byMonth).map(([month, data]) => ({ month, ...data })),
+        totals: { totalVendas, totalLucroTributavel, totalIrPago },
+        totalRecords: yearRecords.length,
+        disclaimer: TAX_DISCLAIMER,
+      });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  const recordSaleSchema = z.object({
+    ticker: z.string().min(1),
+    quantity: z.union([z.string(), z.number()]).transform(v => parseFloat(String(v))).refine(v => v > 0, "quantity deve ser positivo"),
+    salePrice: z.union([z.string(), z.number()]).transform(v => parseFloat(String(v))).refine(v => v > 0, "salePrice deve ser positivo"),
+    assetClass: z.enum(["acoes_br", "fii", "etf_rv", "cripto", "acoes_us", "bdr", "renda_fixa", "renda_fixa_isenta"]).optional(),
+    operationType: z.enum(["swing_trade", "day_trade"]).optional().default("swing_trade"),
+    transactionCosts: z.union([z.string(), z.number()]).transform(v => parseFloat(String(v))).optional().default(0),
+  });
+
+  app.post("/api/v1/tax/record-sale", authMiddleware, async (req, res) => {
+    try {
+      const parsed = recordSaleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ message: "Dados invalidos", errors: parsed.error.flatten().fieldErrors });
+      }
+
+      const { ticker, quantity, salePrice, assetClass, operationType, transactionCosts } = parsed.data;
+
+      const userId = req.userId!;
+      const allAssets = await storage.getAllAssets();
+      const userPortfolios = await storage.getPortfoliosByUser(userId);
+      const portfolioIds = new Set(userPortfolios.map(p => p.id));
+      const asset = allAssets.find(a => a.ticker === ticker && portfolioIds.has(a.portfolioId));
+
+      if (!asset) {
+        return res.status(404).json({ message: "Ativo nao encontrado na sua carteira. Registre o ativo antes de registrar uma venda." });
+      }
+
+      const avgCost = parseFloat(asset.averagePrice || "0");
+      const taxClass = assetClass || mapAssetTypeToTaxClass(asset.assetType);
+
+      const now = new Date();
+      const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const ctx = await getMonthlyContextForUser(userId, month);
+
+      const holdingDays = asset?.purchaseDate
+        ? Math.floor((Date.now() - new Date(asset.purchaseDate).getTime()) / 86400000)
+        : 0;
+
+      const sale = buildSaleTransaction({
+        ticker,
+        assetClass: taxClass,
+        operationType: operationType,
+        quantity,
+        salePrice,
+        averageCost: avgCost,
+        transactionCosts: transactionCosts || 0,
+        holdingDays,
+      });
+
+      if (taxClass === "acoes_br") ctx.totalVendasAcoes += sale.totalSaleValue;
+      else if (taxClass === "cripto") ctx.totalVendasCripto += sale.totalSaleValue;
+      else if (taxClass === "acoes_us" || taxClass === "bdr") ctx.totalVendasAcoesUs += sale.totalSaleValue;
+
+      const result = calculateTax(sale, ctx);
+
+      const record = await storage.createTaxRecord({
+        userId,
+        ticker,
+        assetClass: taxClass,
+        operationType: sale.operationType,
+        saleDate: now,
+        quantity: sale.quantity.toString(),
+        salePrice: sale.salePrice.toString(),
+        averageCost: sale.averageCost.toString(),
+        totalSaleValue: sale.totalSaleValue.toString(),
+        grossProfit: sale.grossProfit.toString(),
+        transactionCosts: sale.transactionCosts.toString(),
+        netProfit: sale.netProfit.toString(),
+        isExempt: result.isExempt,
+        exemptionReason: result.exemptionReason || null,
+        prejuizoCompensado: result.prejuizoCompensado.toString(),
+        lucroTributavel: result.lucroTributavel.toString(),
+        aliquota: result.aliquota.toString(),
+        impostoDevido: result.impostoDevido.toString(),
+        irrfRetido: result.irrfRetido.toString(),
+        impostoAPagar: result.impostoAPagar.toString(),
+      });
+
+      if (sale.netProfit < 0) {
+        let tipo = "swing_trade";
+        if (taxClass === "fii") tipo = "fii";
+        else if (taxClass === "cripto") tipo = "cripto";
+        else if (sale.operationType === "day_trade") tipo = "day_trade";
+
+        const currentPrejuizo = tipo === "swing_trade" ? ctx.prejuizoSwing
+          : tipo === "day_trade" ? ctx.prejuizoDay
+          : tipo === "fii" ? ctx.prejuizoFii : ctx.prejuizoCripto;
+
+        await storage.upsertPrejuizoAcumulado(userId, tipo, currentPrejuizo + sale.netProfit);
+      } else if (result.prejuizoCompensado > 0) {
+        let tipo = "swing_trade";
+        if (taxClass === "fii") tipo = "fii";
+        else if (taxClass === "cripto") tipo = "cripto";
+        else if (sale.operationType === "day_trade") tipo = "day_trade";
+
+        await storage.upsertPrejuizoAcumulado(userId, tipo, result.prejuizoRestanteApos);
+      }
+
+      res.status(201).json({ record, taxResult: result, disclaimer: TAX_DISCLAIMER });
+    } catch (e: any) {
+      res.status(500).json({ message: e.message });
+    }
+  });
+
+  app.patch("/api/v1/tax/darf/:recordId/mark-paid", authMiddleware, async (req, res) => {
+    try {
+      const record = await storage.updateTaxRecord(req.params.recordId, {
+        darfPaid: true,
+        darfPaidDate: new Date(),
+      });
+      if (!record) return res.status(404).json({ message: "Registro nao encontrado" });
+      res.json(record);
     } catch (e: any) {
       res.status(500).json({ message: e.message });
     }

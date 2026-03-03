@@ -386,3 +386,61 @@ export const insertUserRuleSchema = createInsertSchema(userRules).omit({
 
 export type UserRule = typeof userRules.$inferSelect;
 export type InsertUserRule = z.infer<typeof insertUserRuleSchema>;
+
+export const taxRecords = pgTable("tax_records", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  userId: varchar("user_id", { length: 36 })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  ticker: varchar("ticker", { length: 20 }).notNull(),
+  assetClass: varchar("asset_class", { length: 30 }).notNull(),
+  operationType: varchar("operation_type", { length: 20 }).notNull(),
+  saleDate: timestamp("sale_date").notNull(),
+  quantity: decimal("quantity", { precision: 14, scale: 6 }).notNull(),
+  salePrice: decimal("sale_price", { precision: 14, scale: 4 }).notNull(),
+  averageCost: decimal("average_cost", { precision: 14, scale: 4 }).notNull(),
+  totalSaleValue: decimal("total_sale_value", { precision: 14, scale: 2 }).notNull(),
+  grossProfit: decimal("gross_profit", { precision: 14, scale: 2 }).notNull(),
+  transactionCosts: decimal("transaction_costs", { precision: 10, scale: 2 }).default("0"),
+  netProfit: decimal("net_profit", { precision: 14, scale: 2 }).notNull(),
+  isExempt: boolean("is_exempt").default(false),
+  exemptionReason: text("exemption_reason"),
+  prejuizoCompensado: decimal("prejuizo_compensado", { precision: 14, scale: 2 }).default("0"),
+  lucroTributavel: decimal("lucro_tributavel", { precision: 14, scale: 2 }).default("0"),
+  aliquota: decimal("aliquota", { precision: 5, scale: 4 }).default("0"),
+  impostoDevido: decimal("imposto_devido", { precision: 14, scale: 2 }).default("0"),
+  irrfRetido: decimal("irrf_retido", { precision: 10, scale: 2 }).default("0"),
+  impostoAPagar: decimal("imposto_a_pagar", { precision: 14, scale: 2 }).default("0"),
+  darfPaid: boolean("darf_paid").default(false),
+  darfPaidDate: timestamp("darf_paid_date"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const prejuizosAcumulados = pgTable("prejuizos_acumulados", {
+  id: varchar("id", { length: 36 })
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  userId: varchar("user_id", { length: 36 })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  tipo: varchar("tipo", { length: 30 }).notNull(),
+  saldo: decimal("saldo", { precision: 14, scale: 2 }).notNull().default("0"),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertTaxRecordSchema = createInsertSchema(taxRecords).omit({
+  id: true,
+  createdAt: true,
+});
+
+export const insertPrejuizoSchema = createInsertSchema(prejuizosAcumulados).omit({
+  id: true,
+  updatedAt: true,
+});
+
+export type TaxRecord = typeof taxRecords.$inferSelect;
+export type InsertTaxRecord = z.infer<typeof insertTaxRecordSchema>;
+export type PrejuizoAcumulado = typeof prejuizosAcumulados.$inferSelect;
+export type InsertPrejuizo = z.infer<typeof insertPrejuizoSchema>;

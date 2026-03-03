@@ -23,6 +23,7 @@ Key features include:
 - **Real-time Event System:** Utilizes WebSockets for real-time price updates, recommendation changes, alert triggers, and system notifications.
 - **Market Data Service (Melhoria #6):** Resilient multi-provider data fetching with fallback chains, 3-tier in-memory cache, circuit breakers, data quality gates, and health monitoring. Frontend freshness indicators show data source quality in real-time.
 - **Custom Rules Engine (Melhoria #7):** IF→THEN rule engine with visual builder, 8 pre-built templates, rule simulation, and recommendation engine integration. Users create rules without code to override recommendations, block sells, adjust analysis weights, tag assets, and trigger alerts.
+- **Brazilian Taxation Module (Melhoria #8):** Complete tax calculation for ações, FIIs, ETFs, crypto, renda fixa, and US stocks. Includes exemption rules (R$20k/month swing trade, R$35k/month crypto/US), loss carryforward, DARF calculation, recommendation enrichment with tax impact, tax optimizer suggestions, sale simulator, and a dedicated fiscal dashboard page. Mandatory legal disclaimer on all tax UI.
 - **Alert System:** Allows users to set price targets, stop losses, and take profit alerts.
 - **Command Palette:** Global search and navigation functionality.
 - **Dark/Light Mode:** User-selectable theme.
@@ -51,6 +52,19 @@ Located in `server/rules-engine/`, the engine provides:
 - **Frontend:** Rules page with collapsible template gallery, template customization modal (sliders + natural language preview), advanced rule builder dialog, active rules list with toggle/edit/delete
 - **Limits:** Max 50 rules per user, priority levels 1-5 (Critico/Alto/Medio/Baixo/Info)
 - **DB Table:** `user_rules` with jsonb columns for conditionGroup, actions, scopeFilter
+
+### Brazilian Taxation Module Architecture
+Located in `server/taxation/`, the module provides:
+- **Constants:** Tax rates per asset class, exemption limits, DARF codes (6015 for ações/ETF/FII, 4600 for crypto), regressive fixed-income table
+- **Rules:** 6 asset class calculators: AcoesBR (15%/20% swing/day trade, R$20k exemption, IRRF 0.005%), FII (20%, no exemption), ETF (15%), Cripto (15%, R$35k exemption), AcoesUS (15%, R$35k exemption), RendaFixa (regressive 22.5%→15%)
+- **Tax Calculator:** calculateTax(), simulateSaleTax(), mapAssetTypeToTaxClass()
+- **DARF Calculator:** Monthly DARF computation, minimum R$10 rule, due date calculation
+- **Tax Optimizer:** Suggestions for tax-loss harvesting, sale splitting for exemption, fixed-income timing
+- **Recommendation Enricher:** Enriches RETIRAR/REBALANCEAR recommendations with tax impact (estimated IR, net profit, effective rate)
+- **DB Tables:** `taxRecords` (sale transactions + tax calculation), `prejuizosAcumulados` (loss carryforward per type per user)
+- **API Routes:** simulate-sale, monthly-summary, prejuizo-acumulado, darf, optimization-suggestions, year-summary, record-sale, mark-paid
+- **Frontend:** Fiscal dashboard at `/tax` with exemption bars, DARF card, prejuízo card, optimization suggestions, sale simulator, year history table
+- **Legal:** Mandatory disclaimer on all tax UI: "Calculos tributarios sao estimativas para fins informativos..."
 
 ### System Design Choices
 The architecture separates client and server concerns, with a shared schema for Drizzle and Zod validation. The recommendation engine, backtesting module, portfolio intelligence module, risk management module, market data service, and custom rules engine are designed as distinct, modular components within the backend, facilitating maintainability and scalability. The real-time event system uses an in-memory EventEmitter-based pub/sub bus with WebSocket integration for efficient client-server communication. The market data service provides real prices from external APIs with graceful degradation through fallback chains and multi-layer caching.

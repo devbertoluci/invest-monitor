@@ -6,6 +6,7 @@ import {
   FlaskConical,
   Bell,
   Shield,
+  Receipt,
   Settings,
   LogOut,
   Moon,
@@ -35,6 +36,7 @@ const navItems = [
   { title: "Backtest", url: "/backtest", icon: FlaskConical },
   { title: "Alertas", url: "/alerts", icon: Bell },
   { title: "Regras", url: "/rules", icon: Shield },
+  { title: "Fiscal", url: "/tax", icon: Receipt },
   { title: "Configuracoes", url: "/settings", icon: Settings },
 ];
 

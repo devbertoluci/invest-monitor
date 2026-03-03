@@ -1,0 +1,1317 @@
+# Prompt Replit Agent — Melhoria #8: Módulo de Tributação Brasileira
+
+> Este prompt ADICIONA um módulo completo de cálculo tributário ao sistema existente.
+> Depende das Melhorias #1 a #7 já implementadas.
+> Esta é a ÚLTIMA melhoria da série.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+Quando o sistema recomenda RETIRAR, o usuário precisa saber: **qual é o lucro líquido DEPOIS do imposto?** Sem essa informação, a decisão é incompleta. Em muitos casos, a tributação muda completamente a racionalidade — vender um ativo com 18% de lucro que vai gerar 15% de IR pode não valer a pena se a recomendação não é de alta confiança.
+
+Este módulo implementa o cálculo completo de **tributação de investimentos no Brasil**, cobrindo ações, FIIs, ETFs, criptomoedas e renda fixa, com todas as regras de isenção, alíquotas diferenciadas, compensação de prejuízos e DARF.
+
+**AVISO LEGAL obrigatório em toda a UI:** "Cálculos tributários são estimativas para fins informativos. Não substituem orientação de contador ou consultor tributário. Consulte um profissional para sua declaração de IR."
+
+---
+
+## Arquitetura do Módulo
+
+### Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── taxation/
+│   │   ├── __init__.py
+│   │   ├── tax_calculator.py            # Calculadora principal
+│   │   ├── rules/
+│   │   │   ├── __init__.py
+│   │   │   ├── base_rule.py             # Interface base de regra tributária
+│   │   │   ├── acoes_br.py              # Regras para ações brasileiras
+│   │   │   ├── fiis.py                  # Regras para FIIs
+│   │   │   ├── etfs.py                  # Regras para ETFs
+│   │   │   ├── cripto.py                # Regras para criptomoedas
+│   │   │   ├── acoes_us.py              # Regras para ações americanas (BDR/direto)
+│   │   │   ├── renda_fixa.py            # Regras para renda fixa
+│   │   │   └── constants.py             # Alíquotas, limites, tabelas
+│   │   ├── prejuizo_tracker.py          # Rastreamento de prejuízos acumulados
+│   │   ├── darf_calculator.py           # Cálculo de DARF mensal
+│   │   ├── monthly_report.py            # Relatório mensal de operações
+│   │   ├── recommendation_enricher.py   # Enriquece recomendações com dados fiscais
+│   │   ├── tax_optimizer.py             # Sugestões de otimização fiscal
+│   │   └── models.py                    # Dataclasses do módulo
+├── models/
+│   ├── tax_record.py                    # Modelo de banco para registros fiscais
+│   ├── prejuizo_acumulado.py            # Modelo para prejuízos a compensar
+├── routers/
+│   ├── taxation.py                      # Endpoints da API
+```
+
+---
+
+## 1. Constantes Tributárias (rules/constants.py)
+
+```python
+"""
+Regras tributárias para investimentos no Brasil.
+Referência: Instrução Normativa RFB nº 1.585/2015 e atualizações.
+Atualizado em: Março 2026.
+
+AVISO: Regras tributárias podem mudar. Este módulo deve ser revisado
+anualmente ou quando houver alteração na legislação.
+"""
+
+# ══════════════════════════════════════════
+# AÇÕES BRASILEIRAS
+# ══════════════════════════════════════════
+
+ACOES_BR_ALIQUOTA_SWING_TRADE = 0.15         # 15% sobre lucro líquido
+ACOES_BR_ALIQUOTA_DAY_TRADE = 0.20           # 20% sobre lucro líquido
+ACOES_BR_ISENCAO_MENSAL_VENDAS = 20_000.00   # Isenção para vendas até R$ 20.000/mês
+# A isenção se aplica APENAS para swing trade em ações no mercado à vista
+# NÃO se aplica para: day trade, FIIs, ETFs, opções, mercado futuro
+
+ACOES_BR_IRRF_SWING_TRADE = 0.00005          # 0,005% sobre valor da venda (dedo-duro)
+ACOES_BR_IRRF_DAY_TRADE = 0.01               # 1% sobre lucro day trade
+
+# ══════════════════════════════════════════
+# FUNDOS IMOBILIÁRIOS (FIIs)
+# ══════════════════════════════════════════
+
+FII_ALIQUOTA_GANHO_CAPITAL = 0.20            # 20% sobre lucro na venda de cotas
+# FIIs NÃO têm isenção de R$ 20.000
+# Rendimentos (dividendos) de FIIs são ISENTOS de IR para pessoa física
+# (desde que o FII tenha 50+ cotistas e cotas negociadas em bolsa)
+
+FII_RENDIMENTOS_ISENTOS = True               # Dividendos mensais isentos
+
+# ══════════════════════════════════════════
+# ETFs
+# ══════════════════════════════════════════
+
+ETF_ALIQUOTA_RENDA_VARIAVEL = 0.15           # 15% sobre lucro (ETFs de ações)
+ETF_ALIQUOTA_RENDA_FIXA = 0.15               # 15% sobre lucro (ETFs de renda fixa)
+# ETFs NÃO têm isenção de R$ 20.000
+
+# ══════════════════════════════════════════
+# CRIPTOMOEDAS
+# ══════════════════════════════════════════
+
+CRIPTO_ALIQUOTA = 0.15                       # 15% sobre lucro
+CRIPTO_ISENCAO_MENSAL_VENDAS = 35_000.00     # Isenção para vendas até R$ 35.000/mês
+# Isenção se aplica ao total de vendas de TODOS os criptoativos no mês
+
+# Tabela progressiva para lucros acima de R$ 5 milhões (raro mas existe):
+CRIPTO_TABELA_PROGRESSIVA = [
+    # (limite_superior, aliquota)
+    (5_000_000, 0.15),         # Até R$ 5M: 15%
+    (10_000_000, 0.175),       # De R$ 5M a 10M: 17.5%
+    (30_000_000, 0.20),        # De R$ 10M a 30M: 20%
+    (float('inf'), 0.225),     # Acima de R$ 30M: 22.5%
+]
+
+# ══════════════════════════════════════════
+# AÇÕES AMERICANAS (investimento direto ou BDR)
+# ══════════════════════════════════════════
+
+ACOES_US_ALIQUOTA_GANHO_CAPITAL = 0.15       # 15% sobre lucro (em BRL)
+ACOES_US_ISENCAO_MENSAL_VENDAS = 35_000.00   # Isenção para vendas até R$ 35.000/mês
+# Atenção: o lucro é calculado em BRL (câmbio na data da compra vs câmbio na data da venda)
+# Pode haver imposto retido na fonte nos EUA (30% sobre dividendos)
+ACOES_US_DIVIDENDO_RETIDO_FONTE_US = 0.30    # 30% retido pela corretora US
+# Brasil tem acordo de reciprocidade: o imposto pago nos EUA pode ser compensado
+
+# ══════════════════════════════════════════
+# RENDA FIXA
+# ══════════════════════════════════════════
+
+# Tabela regressiva de IR para renda fixa (IOF não incluído):
+RENDA_FIXA_TABELA_REGRESSIVA = [
+    # (dias_corridos, aliquota)
+    (180, 0.225),              # Até 180 dias: 22.5%
+    (360, 0.20),               # De 181 a 360 dias: 20%
+    (720, 0.175),              # De 361 a 720 dias: 17.5%
+    (float('inf'), 0.15),      # Acima de 720 dias: 15%
+]
+
+# Isentos de IR:
+# - LCI (Letra de Crédito Imobiliário)
+# - LCA (Letra de Crédito do Agronegócio)
+# - CRI (Certificado de Recebíveis Imobiliários)
+# - CRA (Certificado de Recebíveis do Agronegócio)
+# - Debêntures incentivadas (Lei 12.431)
+RENDA_FIXA_TIPOS_ISENTOS = ["LCI", "LCA", "CRI", "CRA", "DEBENTURE_INCENTIVADA"]
+
+# ══════════════════════════════════════════
+# COMPENSAÇÃO DE PREJUÍZOS
+# ══════════════════════════════════════════
+
+# Prejuízos podem ser compensados com lucros FUTUROS do MESMO TIPO:
+# - Prejuízo em swing trade → compensa com lucro em swing trade
+# - Prejuízo em day trade → compensa com lucro em day trade
+# - Prejuízo em FIIs → compensa com lucro em FIIs
+# - Prejuízo em cripto → compensa com lucro em cripto
+# Não há prazo para expirar a compensação (pode levar anos)
+
+# ══════════════════════════════════════════
+# DATAS E PRAZOS
+# ══════════════════════════════════════════
+
+DARF_VENCIMENTO_DIA_UTIL = "ultimo_dia_util_mes_seguinte"
+# O DARF do mês deve ser pago até o último dia útil do mês seguinte
+# Código DARF: 6015 (ações/ETFs), 6015 (FIIs), 4600 (cripto)
+
+DARF_CODIGO_ACOES = "6015"
+DARF_CODIGO_FII = "6015"
+DARF_CODIGO_CRIPTO = "4600"
+DARF_VALOR_MINIMO = 10.00  # DARF abaixo de R$ 10 acumula para o mês seguinte
+```
+
+---
+
+## 2. Modelos de Dados (models.py)
+
+```python
+from dataclasses import dataclass, field
+from datetime import date
+from enum import Enum
+from typing import Optional
+
+
+class OperationType(str, Enum):
+    SWING_TRADE = "swing_trade"
+    DAY_TRADE = "day_trade"
+
+
+class TaxAssetClass(str, Enum):
+    ACOES_BR = "acoes_br"
+    FII = "fii"
+    ETF_RV = "etf_rv"
+    ETF_RF = "etf_rf"
+    CRIPTO = "cripto"
+    ACOES_US = "acoes_us"
+    BDR = "bdr"
+    RENDA_FIXA = "renda_fixa"
+    RENDA_FIXA_ISENTA = "renda_fixa_isenta"
+
+
+@dataclass
+class SaleTransaction:
+    """Uma venda realizada (ou simulada)."""
+    ticker: str
+    asset_class: TaxAssetClass
+    operation_type: OperationType
+    sale_date: date
+    quantity: float
+    sale_price: float
+    average_cost: float           # Preço médio de aquisição
+    total_sale_value: float       # quantity × sale_price
+    total_cost_basis: float       # quantity × average_cost
+    gross_profit: float           # total_sale_value - total_cost_basis
+    transaction_costs: float      # Corretagem + emolumentos
+    net_profit: float             # gross_profit - transaction_costs
+
+    # Para ações US: câmbio
+    exchange_rate_buy: Optional[float] = None    # USD/BRL na compra
+    exchange_rate_sell: Optional[float] = None   # USD/BRL na venda
+
+    # Para renda fixa: dias corridos
+    holding_days: Optional[int] = None
+
+
+@dataclass
+class TaxCalculationResult:
+    """Resultado do cálculo de imposto para uma venda."""
+    transaction: SaleTransaction
+
+    # Isenção
+    is_exempt: bool
+    exemption_reason: Optional[str] = None
+    # "Vendas de ações no mês totalizaram R$ 18.500, abaixo do limite de R$ 20.000"
+
+    # Prejuízo compensado
+    prejuizo_compensado: float = 0
+    prejuizo_restante_apos: float = 0
+    # Lucro tributável após compensação
+    lucro_tributavel: float = 0
+
+    # Imposto
+    aliquota: float = 0
+    imposto_devido: float = 0
+    irrf_retido: float = 0        # Imposto retido na fonte (dedo-duro)
+    imposto_a_pagar: float = 0    # imposto_devido - irrf_retido
+
+    # Resumo
+    lucro_liquido_pos_imposto: float = 0
+    # net_profit - imposto_a_pagar
+
+    effective_tax_rate: float = 0
+    # imposto_a_pagar / net_profit (taxa efetiva real)
+
+    interpretation: str = ""
+
+
+@dataclass
+class MonthlyTaxSummary:
+    """Resumo fiscal de um mês."""
+    month: str                     # "2026-03"
+    user_id: str
+
+    # Vendas por classe
+    total_vendas_acoes: float = 0
+    total_vendas_fii: float = 0
+    total_vendas_etf: float = 0
+    total_vendas_cripto: float = 0
+    total_vendas_acoes_us: float = 0
+
+    # Lucros/Prejuízos por classe e tipo
+    lucro_swing_acoes: float = 0
+    lucro_day_trade_acoes: float = 0
+    lucro_fii: float = 0
+    lucro_etf: float = 0
+    lucro_cripto: float = 0
+    lucro_acoes_us: float = 0
+
+    prejuizo_swing_acoes: float = 0
+    prejuizo_day_trade_acoes: float = 0
+    prejuizo_fii: float = 0
+    prejuizo_etf: float = 0
+    prejuizo_cripto: float = 0
+    prejuizo_acoes_us: float = 0
+
+    # Isenções aplicadas
+    isencao_acoes_aplicada: bool = False
+    isencao_cripto_aplicada: bool = False
+    isencao_acoes_us_aplicada: bool = False
+
+    # Compensações de prejuízo
+    prejuizo_compensado_swing: float = 0
+    prejuizo_compensado_day_trade: float = 0
+    prejuizo_compensado_fii: float = 0
+    prejuizo_compensado_cripto: float = 0
+
+    # DARFs
+    darfs: list["DARFInfo"] = field(default_factory=list)
+
+    # Total
+    total_imposto_mes: float = 0
+    total_lucro_liquido: float = 0
+
+
+@dataclass
+class DARFInfo:
+    """Informações para emissão de uma DARF."""
+    codigo: str                    # "6015", "4600"
+    descricao: str                 # "IR sobre operações em bolsa"
+    periodo_apuracao: str          # "03/2026"
+    vencimento: str                # "30/04/2026"
+    valor_principal: float
+    asset_classes_included: list[str]
+    cnpj_contribuinte: Optional[str] = None
+
+    acima_minimo: bool = True
+    # Se valor < R$ 10, acumula para o mês seguinte
+
+
+@dataclass
+class PrejuizoAcumulado:
+    """Saldo de prejuízo acumulado por tipo de operação."""
+    user_id: str
+    tipo: str                      # "swing_trade", "day_trade", "fii", "cripto"
+    saldo: float                   # Valor acumulado de prejuízo a compensar
+    ultima_atualizacao: str
+    historico: list[dict]
+    # [{"mes": "2026-01", "prejuizo": -1500, "compensado": 800, "saldo": -700}]
+
+
+@dataclass
+class TaxImpactOnRecommendation:
+    """Impacto fiscal na recomendação de venda."""
+    ticker: str
+    recommendation: str            # RETIRAR / REBALANCEAR
+    confidence: float
+
+    # Sem considerar imposto
+    gross_profit_brl: float
+    gross_return_pct: float
+
+    # Com imposto
+    estimated_tax: float
+    net_profit_brl: float
+    net_return_pct: float
+    effective_tax_rate: float
+
+    # Análise
+    tax_changes_decision: bool
+    # True se o lucro líquido pós-imposto torna a venda desvantajosa
+    tax_adjusted_recommendation: str
+    tax_reasoning: str
+    # "Após IR de R$ 1.230 (15%), o lucro líquido seria R$ 6.970 (8,9%).
+    #  A recomendação de RETIRAR se mantém com confiança ajustada de 72→65."
+
+    # Otimização
+    optimization_suggestion: Optional[str] = None
+    # "Se esperar mais 15 dias, as vendas do mês ficarão abaixo de R$ 20.000
+    #  e a operação será isenta de IR, economizando R$ 1.230."
+
+
+@dataclass
+class TaxOptimizationSuggestion:
+    """Sugestão de otimização fiscal."""
+    type: str
+    title: str
+    description: str
+    estimated_savings_brl: float
+    action_required: str
+    urgency: str                   # "immediate", "this_month", "this_quarter", "year_end"
+```
+
+---
+
+## 3. Regras por Classe de Ativo
+
+### Ações Brasileiras (rules/acoes_br.py)
+
+```python
+class AcoesBRTaxRule:
+    """Regras tributárias para ações brasileiras (B3)."""
+
+    def calculate(
+        self,
+        sale: SaleTransaction,
+        monthly_sales_total: float,
+        prejuizo_acumulado_swing: float,
+        prejuizo_acumulado_day: float,
+    ) -> TaxCalculationResult:
+
+        result = TaxCalculationResult(transaction=sale)
+
+        # ── 1. Verifica isenção (R$ 20k/mês) ──
+        # Isenção SOMENTE para swing trade
+        if sale.operation_type == OperationType.SWING_TRADE:
+            if monthly_sales_total <= ACOES_BR_ISENCAO_MENSAL_VENDAS:
+                result.is_exempt = True
+                result.exemption_reason = (
+                    f"Vendas de ações no mês totalizaram "
+                    f"R$ {monthly_sales_total:,.2f}, abaixo do limite "
+                    f"de R$ {ACOES_BR_ISENCAO_MENSAL_VENDAS:,.0f}."
+                )
+                result.lucro_liquido_pos_imposto = sale.net_profit
+                result.interpretation = (
+                    f"Operação ISENTA de IR. Lucro líquido: "
+                    f"R$ {sale.net_profit:,.2f}."
+                )
+                return result
+
+        # ── 2. Calcula lucro/prejuízo ──
+        if sale.net_profit <= 0:
+            # Prejuízo: não gera imposto, acumula para compensação futura
+            result.is_exempt = False
+            result.lucro_tributavel = 0
+            result.imposto_devido = 0
+            result.lucro_liquido_pos_imposto = sale.net_profit
+            result.interpretation = (
+                f"Operação com prejuízo de R$ {abs(sale.net_profit):,.2f}. "
+                f"Valor será acumulado para compensação em operações futuras "
+                f"do mesmo tipo ({sale.operation_type.value})."
+            )
+            return result
+
+        # ── 3. Compensa prejuízo acumulado ──
+        lucro = sale.net_profit
+        compensavel = 0
+
+        if sale.operation_type == OperationType.SWING_TRADE and prejuizo_acumulado_swing < 0:
+            compensavel = min(lucro, abs(prejuizo_acumulado_swing))
+            lucro -= compensavel
+            result.prejuizo_compensado = compensavel
+            result.prejuizo_restante_apos = prejuizo_acumulado_swing + compensavel
+
+        elif sale.operation_type == OperationType.DAY_TRADE and prejuizo_acumulado_day < 0:
+            compensavel = min(lucro, abs(prejuizo_acumulado_day))
+            lucro -= compensavel
+            result.prejuizo_compensado = compensavel
+            result.prejuizo_restante_apos = prejuizo_acumulado_day + compensavel
+
+        result.lucro_tributavel = lucro
+
+        # ── 4. Aplica alíquota ──
+        if sale.operation_type == OperationType.SWING_TRADE:
+            result.aliquota = ACOES_BR_ALIQUOTA_SWING_TRADE
+        else:
+            result.aliquota = ACOES_BR_ALIQUOTA_DAY_TRADE
+
+        result.imposto_devido = result.lucro_tributavel * result.aliquota
+
+        # ── 5. IRRF (dedo-duro) ──
+        if sale.operation_type == OperationType.SWING_TRADE:
+            result.irrf_retido = sale.total_sale_value * ACOES_BR_IRRF_SWING_TRADE
+        else:
+            result.irrf_retido = max(0, sale.net_profit) * ACOES_BR_IRRF_DAY_TRADE
+
+        result.imposto_a_pagar = max(0, result.imposto_devido - result.irrf_retido)
+        result.lucro_liquido_pos_imposto = sale.net_profit - result.imposto_a_pagar
+        result.effective_tax_rate = (
+            result.imposto_a_pagar / sale.net_profit * 100
+            if sale.net_profit > 0 else 0
+        )
+
+        # ── 6. Interpretação ──
+        parts = [
+            f"Lucro bruto: R$ {sale.net_profit:,.2f}."
+        ]
+        if compensavel > 0:
+            parts.append(
+                f"Prejuízo compensado: R$ {compensavel:,.2f}."
+            )
+        parts.append(
+            f"Lucro tributável: R$ {result.lucro_tributavel:,.2f}."
+        )
+        parts.append(
+            f"Alíquota: {result.aliquota*100:.0f}% ({sale.operation_type.value})."
+        )
+        parts.append(
+            f"IR devido: R$ {result.imposto_devido:,.2f}."
+        )
+        if result.irrf_retido > 0:
+            parts.append(
+                f"IRRF retido na fonte: R$ {result.irrf_retido:,.2f}."
+            )
+        parts.append(
+            f"IR a pagar via DARF: R$ {result.imposto_a_pagar:,.2f}."
+        )
+        parts.append(
+            f"Lucro líquido final: R$ {result.lucro_liquido_pos_imposto:,.2f} "
+            f"(taxa efetiva: {result.effective_tax_rate:.1f}%)."
+        )
+
+        result.interpretation = " ".join(parts)
+        return result
+```
+
+### FIIs (rules/fiis.py)
+
+```python
+class FIITaxRule:
+    """Regras tributárias para Fundos Imobiliários."""
+
+    def calculate(
+        self,
+        sale: SaleTransaction,
+        prejuizo_acumulado_fii: float,
+    ) -> TaxCalculationResult:
+
+        result = TaxCalculationResult(transaction=sale)
+
+        # FIIs NÃO têm isenção de R$ 20.000
+        result.is_exempt = False
+
+        if sale.net_profit <= 0:
+            result.lucro_tributavel = 0
+            result.lucro_liquido_pos_imposto = sale.net_profit
+            result.interpretation = (
+                f"Venda de {sale.ticker} com prejuízo de R$ {abs(sale.net_profit):,.2f}. "
+                f"Valor acumulado para compensar lucros futuros em FIIs."
+            )
+            return result
+
+        # Compensação de prejuízo (somente com outros FIIs)
+        lucro = sale.net_profit
+        compensavel = 0
+        if prejuizo_acumulado_fii < 0:
+            compensavel = min(lucro, abs(prejuizo_acumulado_fii))
+            lucro -= compensavel
+            result.prejuizo_compensado = compensavel
+            result.prejuizo_restante_apos = prejuizo_acumulado_fii + compensavel
+
+        result.lucro_tributavel = lucro
+        result.aliquota = FII_ALIQUOTA_GANHO_CAPITAL
+        result.imposto_devido = lucro * result.aliquota
+        result.imposto_a_pagar = result.imposto_devido
+        result.lucro_liquido_pos_imposto = sale.net_profit - result.imposto_a_pagar
+        result.effective_tax_rate = (
+            result.imposto_a_pagar / sale.net_profit * 100
+            if sale.net_profit > 0 else 0
+        )
+
+        result.interpretation = (
+            f"Venda de FII {sale.ticker}: lucro de R$ {sale.net_profit:,.2f}. "
+            f"FIIs não possuem isenção de R$ 20.000. "
+            f"{'Prejuízo compensado: R$ ' + f'{compensavel:,.2f}. ' if compensavel > 0 else ''}"
+            f"Alíquota: 20%. "
+            f"IR a pagar: R$ {result.imposto_a_pagar:,.2f}. "
+            f"Lucro líquido: R$ {result.lucro_liquido_pos_imposto:,.2f}."
+        )
+        return result
+```
+
+### Criptomoedas (rules/cripto.py)
+
+```python
+class CriptoTaxRule:
+    """Regras tributárias para criptomoedas."""
+
+    def calculate(
+        self,
+        sale: SaleTransaction,
+        monthly_sales_total_cripto: float,
+        prejuizo_acumulado_cripto: float,
+    ) -> TaxCalculationResult:
+
+        result = TaxCalculationResult(transaction=sale)
+
+        # Isenção: vendas totais de cripto no mês <= R$ 35.000
+        if monthly_sales_total_cripto <= CRIPTO_ISENCAO_MENSAL_VENDAS:
+            result.is_exempt = True
+            result.exemption_reason = (
+                f"Vendas de criptoativos no mês totalizaram "
+                f"R$ {monthly_sales_total_cripto:,.2f}, abaixo do limite "
+                f"de R$ {CRIPTO_ISENCAO_MENSAL_VENDAS:,.0f}."
+            )
+            result.lucro_liquido_pos_imposto = sale.net_profit
+            result.interpretation = (
+                f"Operação ISENTA de IR. Lucro líquido: "
+                f"R$ {sale.net_profit:,.2f}."
+            )
+            return result
+
+        if sale.net_profit <= 0:
+            result.lucro_tributavel = 0
+            result.lucro_liquido_pos_imposto = sale.net_profit
+            result.interpretation = (
+                f"Venda de {sale.ticker} com prejuízo de R$ {abs(sale.net_profit):,.2f}. "
+                f"Valor acumulado para compensar lucros futuros em cripto."
+            )
+            return result
+
+        # Compensação
+        lucro = sale.net_profit
+        compensavel = 0
+        if prejuizo_acumulado_cripto < 0:
+            compensavel = min(lucro, abs(prejuizo_acumulado_cripto))
+            lucro -= compensavel
+            result.prejuizo_compensado = compensavel
+
+        result.lucro_tributavel = lucro
+
+        # Tabela progressiva (para volumes muito altos)
+        result.aliquota = self._get_aliquota(lucro)
+        result.imposto_devido = lucro * result.aliquota
+        result.imposto_a_pagar = result.imposto_devido
+        result.lucro_liquido_pos_imposto = sale.net_profit - result.imposto_a_pagar
+        result.effective_tax_rate = (
+            result.imposto_a_pagar / sale.net_profit * 100
+            if sale.net_profit > 0 else 0
+        )
+
+        result.interpretation = (
+            f"Venda de {sale.ticker}: lucro de R$ {sale.net_profit:,.2f}. "
+            f"Vendas cripto no mês: R$ {monthly_sales_total_cripto:,.2f} "
+            f"(acima da isenção de R$ 35.000). "
+            f"{'Prejuízo compensado: R$ ' + f'{compensavel:,.2f}. ' if compensavel > 0 else ''}"
+            f"Alíquota: {result.aliquota*100:.1f}%. "
+            f"IR a pagar: R$ {result.imposto_a_pagar:,.2f}. "
+            f"Lucro líquido: R$ {result.lucro_liquido_pos_imposto:,.2f}."
+        )
+        return result
+
+    def _get_aliquota(self, lucro: float) -> float:
+        for limite, aliquota in CRIPTO_TABELA_PROGRESSIVA:
+            if lucro <= limite:
+                return aliquota
+        return 0.225
+```
+
+### Renda Fixa (rules/renda_fixa.py)
+
+```python
+class RendaFixaTaxRule:
+    """Regras tributárias para renda fixa."""
+
+    def calculate(
+        self,
+        sale: SaleTransaction,
+    ) -> TaxCalculationResult:
+
+        result = TaxCalculationResult(transaction=sale)
+
+        # Tipos isentos
+        asset_subtype = self._get_subtype(sale.ticker)
+        if asset_subtype in RENDA_FIXA_TIPOS_ISENTOS:
+            result.is_exempt = True
+            result.exemption_reason = (
+                f"{asset_subtype} é isento de Imposto de Renda para pessoa física."
+            )
+            result.lucro_liquido_pos_imposto = sale.net_profit
+            return result
+
+        if sale.net_profit <= 0:
+            result.lucro_tributavel = 0
+            result.lucro_liquido_pos_imposto = sale.net_profit
+            return result
+
+        # Tabela regressiva por prazo
+        holding_days = sale.holding_days or 365  # Default 1 ano
+        aliquota = self._get_aliquota_por_prazo(holding_days)
+
+        result.lucro_tributavel = sale.net_profit
+        result.aliquota = aliquota
+        result.imposto_devido = sale.net_profit * aliquota
+        result.imposto_a_pagar = result.imposto_devido
+        result.lucro_liquido_pos_imposto = sale.net_profit - result.imposto_a_pagar
+        result.effective_tax_rate = aliquota * 100
+
+        result.interpretation = (
+            f"Renda fixa com prazo de {holding_days} dias. "
+            f"Alíquota: {aliquota*100:.1f}% (tabela regressiva). "
+            f"IR: R$ {result.imposto_a_pagar:,.2f}. "
+            f"Rendimento líquido: R$ {result.lucro_liquido_pos_imposto:,.2f}."
+        )
+        return result
+
+    def _get_aliquota_por_prazo(self, dias: int) -> float:
+        for limite_dias, aliquota in RENDA_FIXA_TABELA_REGRESSIVA:
+            if dias <= limite_dias:
+                return aliquota
+        return 0.15
+
+    def _get_subtype(self, ticker: str) -> str:
+        # Mapeamento simplificado — em produção, buscar do cadastro do ativo
+        if "LCI" in ticker.upper(): return "LCI"
+        if "LCA" in ticker.upper(): return "LCA"
+        if "CRI" in ticker.upper(): return "CRI"
+        if "CRA" in ticker.upper(): return "CRA"
+        return "CDB"
+```
+
+---
+
+## 4. Tax Calculator — Orquestrador (tax_calculator.py)
+
+```python
+class TaxCalculator:
+    """
+    Ponto de entrada único para cálculos tributários.
+    Roteia para a regra correta baseado na classe do ativo.
+    """
+
+    def __init__(self, db):
+        self.db = db
+        self.rules = {
+            TaxAssetClass.ACOES_BR: AcoesBRTaxRule(),
+            TaxAssetClass.FII: FIITaxRule(),
+            TaxAssetClass.ETF_RV: ETFTaxRule(),
+            TaxAssetClass.CRIPTO: CriptoTaxRule(),
+            TaxAssetClass.ACOES_US: AcoesUSTaxRule(),
+            TaxAssetClass.BDR: AcoesUSTaxRule(),
+            TaxAssetClass.RENDA_FIXA: RendaFixaTaxRule(),
+            TaxAssetClass.RENDA_FIXA_ISENTA: RendaFixaTaxRule(),
+        }
+        self.prejuizo_tracker = PrejuizoTracker(db)
+
+    async def calculate_tax_on_sale(
+        self,
+        user_id: str,
+        sale: SaleTransaction,
+    ) -> TaxCalculationResult:
+        """Calcula imposto para uma venda real ou simulada."""
+
+        rule = self.rules.get(sale.asset_class)
+        if not rule:
+            raise ValueError(f"Classe de ativo não suportada: {sale.asset_class}")
+
+        # Busca dados auxiliares
+        monthly_sales = await self._get_monthly_sales(user_id, sale.sale_date, sale.asset_class)
+        prejuizos = await self.prejuizo_tracker.get_saldos(user_id)
+
+        # Roteia para a regra correta
+        if sale.asset_class == TaxAssetClass.ACOES_BR:
+            return rule.calculate(
+                sale=sale,
+                monthly_sales_total=monthly_sales + sale.total_sale_value,
+                prejuizo_acumulado_swing=prejuizos.get("swing_trade", 0),
+                prejuizo_acumulado_day=prejuizos.get("day_trade", 0),
+            )
+        elif sale.asset_class == TaxAssetClass.FII:
+            return rule.calculate(
+                sale=sale,
+                prejuizo_acumulado_fii=prejuizos.get("fii", 0),
+            )
+        elif sale.asset_class == TaxAssetClass.CRIPTO:
+            return rule.calculate(
+                sale=sale,
+                monthly_sales_total_cripto=monthly_sales + sale.total_sale_value,
+                prejuizo_acumulado_cripto=prejuizos.get("cripto", 0),
+            )
+        elif sale.asset_class == TaxAssetClass.RENDA_FIXA:
+            return rule.calculate(sale=sale)
+        else:
+            return rule.calculate(sale=sale)
+
+    async def simulate_tax_on_recommendation(
+        self,
+        user_id: str,
+        ticker: str,
+        quantity: float,
+        current_price: float,
+        average_price: float,
+        asset_class: TaxAssetClass,
+        recommendation: str,
+        confidence: float,
+    ) -> TaxImpactOnRecommendation:
+        """
+        Simula o impacto fiscal de seguir uma recomendação de venda.
+        Usado para enriquecer o output do Recommendation Engine.
+        """
+
+        sale = SaleTransaction(
+            ticker=ticker,
+            asset_class=asset_class,
+            operation_type=OperationType.SWING_TRADE,
+            sale_date=date.today(),
+            quantity=quantity,
+            sale_price=current_price,
+            average_cost=average_price,
+            total_sale_value=quantity * current_price,
+            total_cost_basis=quantity * average_price,
+            gross_profit=(current_price - average_price) * quantity,
+            transaction_costs=quantity * current_price * 0.0003,
+            net_profit=((current_price - average_price) * quantity) - (quantity * current_price * 0.0003),
+        )
+
+        tax_result = await self.calculate_tax_on_sale(user_id, sale)
+
+        gross_return = ((current_price - average_price) / average_price) * 100
+        net_return = (tax_result.lucro_liquido_pos_imposto / sale.total_cost_basis) * 100
+
+        # Analisa se o imposto muda a decisão
+        tax_changes_decision = False
+        adjusted_rec = recommendation
+        reasoning = ""
+
+        if recommendation == "RETIRAR" and tax_result.imposto_a_pagar > 0:
+            # Se o lucro líquido pós-imposto é menor que 3%, pode não valer
+            if net_return < 3 and gross_return > 3:
+                tax_changes_decision = True
+                adjusted_rec = "REBALANCEAR"
+                reasoning = (
+                    f"Após IR de R$ {tax_result.imposto_a_pagar:,.2f} "
+                    f"({tax_result.effective_tax_rate:.1f}%), "
+                    f"o retorno líquido cai de {gross_return:.1f}% para {net_return:.1f}%. "
+                    f"Considere manter a posição ou vender apenas parcialmente."
+                )
+            else:
+                reasoning = (
+                    f"Após IR de R$ {tax_result.imposto_a_pagar:,.2f} "
+                    f"({tax_result.effective_tax_rate:.1f}%), "
+                    f"o lucro líquido será R$ {tax_result.lucro_liquido_pos_imposto:,.2f} "
+                    f"({net_return:.1f}%). Recomendação RETIRAR mantida."
+                )
+        elif tax_result.is_exempt:
+            reasoning = (
+                f"Operação ISENTA de IR. "
+                f"{'(' + tax_result.exemption_reason + ')' if tax_result.exemption_reason else ''} "
+                f"Lucro líquido integral: R$ {sale.net_profit:,.2f}."
+            )
+
+        # Sugestão de otimização
+        optimization = await self._check_optimization(user_id, sale, tax_result)
+
+        return TaxImpactOnRecommendation(
+            ticker=ticker,
+            recommendation=recommendation,
+            confidence=confidence,
+            gross_profit_brl=round(sale.net_profit, 2),
+            gross_return_pct=round(gross_return, 2),
+            estimated_tax=round(tax_result.imposto_a_pagar, 2),
+            net_profit_brl=round(tax_result.lucro_liquido_pos_imposto, 2),
+            net_return_pct=round(net_return, 2),
+            effective_tax_rate=round(tax_result.effective_tax_rate, 1),
+            tax_changes_decision=tax_changes_decision,
+            tax_adjusted_recommendation=adjusted_rec,
+            tax_reasoning=reasoning,
+            optimization_suggestion=optimization,
+        )
+
+    async def _check_optimization(self, user_id, sale, tax_result) -> Optional[str]:
+        """Verifica se há otimização fiscal possível."""
+
+        if tax_result.is_exempt:
+            return None
+
+        # Otimização 1: esperar para ficar dentro da isenção de R$ 20k
+        if sale.asset_class == TaxAssetClass.ACOES_BR:
+            monthly_total = await self._get_monthly_sales(
+                user_id, sale.sale_date, sale.asset_class
+            )
+            remaining_exemption = ACOES_BR_ISENCAO_MENSAL_VENDAS - monthly_total
+            if remaining_exemption > 0 and sale.total_sale_value > remaining_exemption:
+                partial_qty = int(remaining_exemption / sale.sale_price)
+                if partial_qty > 0:
+                    return (
+                        f"Se vender apenas {partial_qty} unidades "
+                        f"(R$ {partial_qty * sale.sale_price:,.2f}), "
+                        f"as vendas do mês ficam dentro da isenção de R$ 20.000 e "
+                        f"você economiza R$ {tax_result.imposto_a_pagar:,.2f} em IR. "
+                        f"Venda o restante no mês seguinte."
+                    )
+
+        # Otimização 2: compensar com ativo em prejuízo
+        prejuizos = await self.prejuizo_tracker.get_saldos(user_id)
+        tipo_prejuizo = self._map_asset_class_to_prejuizo_tipo(sale.asset_class)
+        saldo_prejuizo = prejuizos.get(tipo_prejuizo, 0)
+
+        if saldo_prejuizo >= 0 and sale.net_profit > 0:
+            # Tem lucro mas sem prejuízo para compensar
+            # Verifica se tem ativos em prejuízo que poderiam ser vendidos
+            return (
+                "Considere vender ativos com prejuízo no mesmo mês para "
+                "compensar o lucro e reduzir o IR. Prejuízos do mesmo tipo "
+                "podem ser compensados."
+            )
+
+        return None
+
+    async def _get_monthly_sales(self, user_id, ref_date, asset_class) -> float:
+        """Soma vendas do mês para verificar isenção."""
+        # Busca no banco de transações
+        pass
+
+    def _map_asset_class_to_prejuizo_tipo(self, asset_class):
+        mapping = {
+            TaxAssetClass.ACOES_BR: "swing_trade",
+            TaxAssetClass.FII: "fii",
+            TaxAssetClass.CRIPTO: "cripto",
+            TaxAssetClass.ETF_RV: "swing_trade",
+        }
+        return mapping.get(asset_class, "swing_trade")
+```
+
+---
+
+## 5. Tax Optimizer (tax_optimizer.py)
+
+```python
+class TaxOptimizer:
+    """
+    Analisa a carteira e gera sugestões proativas de otimização fiscal.
+    Roda 1x por semana ou sob demanda.
+    """
+
+    async def analyze(
+        self,
+        user_id: str,
+        assets: list[dict],
+        current_month_sales: dict,
+    ) -> list[TaxOptimizationSuggestion]:
+
+        suggestions = []
+
+        # ── 1. Tax Loss Harvesting ──
+        # Ativos com prejuízo que poderiam ser vendidos para compensar lucros futuros
+        assets_with_loss = [a for a in assets if a.get("return_pct", 0) < -5]
+        assets_with_gain = [a for a in assets if a.get("return_pct", 0) > 15]
+
+        if assets_with_loss and assets_with_gain:
+            total_loss = sum(
+                a["current_value"] - a["total_invested"]
+                for a in assets_with_loss
+            )
+            suggestions.append(TaxOptimizationSuggestion(
+                type="tax_loss_harvesting",
+                title="Tax Loss Harvesting",
+                description=(
+                    f"Você tem {len(assets_with_loss)} ativo(s) com prejuízo acumulado "
+                    f"de R$ {abs(total_loss):,.0f}. Considere vendê-los para gerar "
+                    f"prejuízo fiscal que pode ser compensado com lucros futuros, "
+                    f"reduzindo o IR."
+                ),
+                estimated_savings_brl=round(abs(total_loss) * 0.15, 2),
+                action_required="Vender ativos em prejuízo antes do fim do ano fiscal.",
+                urgency="this_quarter",
+            ))
+
+        # ── 2. Controle da isenção de R$ 20k (ações) ──
+        acoes_sales = current_month_sales.get("acoes_br", 0)
+        remaining = ACOES_BR_ISENCAO_MENSAL_VENDAS - acoes_sales
+
+        if remaining > 0 and remaining < 5000:
+            suggestions.append(TaxOptimizationSuggestion(
+                type="exemption_limit_approaching",
+                title="Limite de Isenção de Ações Próximo",
+                description=(
+                    f"Você já vendeu R$ {acoes_sales:,.0f} em ações este mês. "
+                    f"Restam R$ {remaining:,.0f} de vendas isentas. "
+                    f"Vendas adicionais acima de R$ {ACOES_BR_ISENCAO_MENSAL_VENDAS:,.0f} "
+                    f"serão tributadas em 15%."
+                ),
+                estimated_savings_brl=0,
+                action_required="Planeje vendas maiores para o próximo mês se possível.",
+                urgency="this_month",
+            ))
+
+        # ── 3. Controle da isenção de R$ 35k (cripto) ──
+        cripto_sales = current_month_sales.get("cripto", 0)
+        remaining_cripto = CRIPTO_ISENCAO_MENSAL_VENDAS - cripto_sales
+
+        if remaining_cripto > 0 and remaining_cripto < 10000:
+            suggestions.append(TaxOptimizationSuggestion(
+                type="crypto_exemption_approaching",
+                title="Limite de Isenção Cripto Próximo",
+                description=(
+                    f"Vendas de cripto no mês: R$ {cripto_sales:,.0f}. "
+                    f"Restam R$ {remaining_cripto:,.0f} de isenção."
+                ),
+                estimated_savings_brl=0,
+                action_required="Distribua vendas entre meses para maximizar isenção.",
+                urgency="this_month",
+            ))
+
+        # ── 4. Renda fixa: prazo da tabela regressiva ──
+        for asset in assets:
+            if asset.get("asset_class") == "RENDA_FIXA":
+                holding = asset.get("holding_days", 0)
+                if 160 <= holding < 180:
+                    savings = asset.get("return_brl", 0) * 0.025
+                    suggestions.append(TaxOptimizationSuggestion(
+                        type="rf_regressiva_wait",
+                        title=f"Espere {180 - holding} dias para menor IR em {asset['ticker']}",
+                        description=(
+                            f"{asset['ticker']} está há {holding} dias. "
+                            f"Se esperar até 180 dias, a alíquota cai de 22,5% para 20%."
+                        ),
+                        estimated_savings_brl=round(savings, 2),
+                        action_required=f"Não resgate antes de {180 - holding} dias.",
+                        urgency="immediate",
+                    ))
+                elif 350 <= holding < 360:
+                    savings = asset.get("return_brl", 0) * 0.025
+                    suggestions.append(TaxOptimizationSuggestion(
+                        type="rf_regressiva_wait",
+                        title=f"Espere {360 - holding} dias para menor IR em {asset['ticker']}",
+                        description=(
+                            f"{asset['ticker']} está há {holding} dias. "
+                            f"Se esperar até 360 dias, a alíquota cai de 20% para 17,5%."
+                        ),
+                        estimated_savings_brl=round(savings, 2),
+                        action_required=f"Não resgate antes de {360 - holding} dias.",
+                        urgency="immediate",
+                    ))
+
+        # ── 5. DARF acumulado (< R$ 10) ──
+        # Se tem DARF < R$ 10 acumulado, avisar que precisa pagar junto no próximo mês
+
+        return sorted(suggestions, key=lambda s: {"immediate": 0, "this_month": 1, "this_quarter": 2, "year_end": 3}.get(s.urgency, 4))
+```
+
+---
+
+## 6. Modelo de Banco
+
+```python
+# models/tax_record.py
+
+class TaxRecord(Base):
+    __tablename__ = "tax_records"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    user_id = Column(UUID, ForeignKey("users.id"), nullable=False, index=True)
+    ticker = Column(String, nullable=False)
+    asset_class = Column(String, nullable=False)
+    operation_type = Column(String, nullable=False)
+    sale_date = Column(Date, nullable=False)
+    quantity = Column(Numeric(14, 6))
+    sale_price = Column(Numeric(14, 4))
+    average_cost = Column(Numeric(14, 4))
+    total_sale_value = Column(Numeric(14, 2))
+    gross_profit = Column(Numeric(14, 2))
+    transaction_costs = Column(Numeric(10, 2))
+    net_profit = Column(Numeric(14, 2))
+    is_exempt = Column(Boolean, default=False)
+    prejuizo_compensado = Column(Numeric(14, 2), default=0)
+    lucro_tributavel = Column(Numeric(14, 2))
+    aliquota = Column(Numeric(5, 4))
+    imposto_devido = Column(Numeric(14, 2))
+    irrf_retido = Column(Numeric(10, 2), default=0)
+    imposto_a_pagar = Column(Numeric(14, 2))
+    darf_paid = Column(Boolean, default=False)
+    darf_paid_date = Column(Date, nullable=True)
+    created_at = Column(DateTime, default=func.now())
+
+    __table_args__ = (
+        Index("idx_tax_user_month", "user_id", "sale_date"),
+    )
+
+
+# models/prejuizo_acumulado.py
+
+class PrejuizoAcumulado(Base):
+    __tablename__ = "prejuizos_acumulados"
+
+    id = Column(UUID, primary_key=True, default=uuid4)
+    user_id = Column(UUID, ForeignKey("users.id"), nullable=False, index=True)
+    tipo = Column(String, nullable=False)
+    # "swing_trade", "day_trade", "fii", "cripto"
+    saldo = Column(Numeric(14, 2), default=0)
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "tipo", name="uq_prejuizo_user_tipo"),
+    )
+```
+
+---
+
+## 7. Integração com Recommendation Engine
+
+```python
+# Em services/recommendation_engine/engine.py
+# Adicionar chamada ao TaxCalculator no final do analyze()
+
+async def analyze(self, asset, user_risk, ...):
+    """Analisa ativo. ADICIONAR enriquecimento fiscal."""
+
+    result = ...  # Análise existente (Melhorias #1-#7)
+
+    # ═══ NOVO: Enriquecimento fiscal ═══
+    if result.recommendation in ("RETIRAR", "REBALANCEAR"):
+        tax_impact = await tax_calculator.simulate_tax_on_recommendation(
+            user_id=str(portfolio.user_id),
+            ticker=asset.ticker,
+            quantity=asset.quantity,
+            current_price=asset.current_price,
+            average_price=asset.average_price,
+            asset_class=self._map_to_tax_class(asset.asset_type),
+            recommendation=result.recommendation,
+            confidence=result.confidence,
+        )
+
+        # Adiciona dados fiscais ao resultado
+        result.tax_impact = tax_impact
+
+        # Se o imposto muda a decisão, adiciona razão
+        if tax_impact.tax_changes_decision:
+            result.recommendation = tax_impact.tax_adjusted_recommendation
+            result.reasons.insert(0, tax_impact.tax_reasoning)
+
+        # Adiciona nota fiscal
+        result.reasons.append(
+            f"Impacto fiscal: IR estimado de R$ {tax_impact.estimated_tax:,.2f} "
+            f"({tax_impact.effective_tax_rate:.1f}%). "
+            f"Lucro líquido pós-IR: R$ {tax_impact.net_profit_brl:,.2f} "
+            f"({tax_impact.net_return_pct:.1f}%)."
+        )
+
+        if tax_impact.optimization_suggestion:
+            result.reasons.append(f"💡 {tax_impact.optimization_suggestion}")
+
+    return result
+```
+
+---
+
+## 8. Endpoints da API
+
+```python
+# routers/taxation.py
+
+@router.get("/tax/simulate-sale")
+async def simulate_sale_tax(
+    ticker: str,
+    quantity: float = Query(..., gt=0),
+    sale_price: Optional[float] = None,
+    current_user = Depends(get_current_user),
+):
+    """
+    Simula o imposto de uma venda.
+    Se sale_price não informado, usa cotação atual.
+    """
+    pass
+
+@router.get("/tax/monthly-summary")
+async def get_monthly_summary(
+    month: str = Query(..., regex=r"^\d{4}-\d{2}$"),
+    current_user = Depends(get_current_user),
+):
+    """Retorna resumo fiscal do mês."""
+    pass
+
+@router.get("/tax/monthly-summary/current")
+async def get_current_month_summary(
+    current_user = Depends(get_current_user),
+):
+    """Retorna resumo fiscal do mês atual."""
+    pass
+
+@router.get("/tax/prejuizo-acumulado")
+async def get_prejuizo_acumulado(
+    current_user = Depends(get_current_user),
+):
+    """Retorna saldo de prejuízo acumulado por tipo."""
+    pass
+
+@router.get("/tax/darf/{month}")
+async def get_darf_info(
+    month: str = Query(..., regex=r"^\d{4}-\d{2}$"),
+    current_user = Depends(get_current_user),
+):
+    """Retorna dados para emissão da DARF do mês."""
+    pass
+
+@router.get("/tax/optimization-suggestions")
+async def get_tax_optimizations(
+    current_user = Depends(get_current_user),
+):
+    """Retorna sugestões de otimização fiscal."""
+    pass
+
+@router.get("/tax/year-summary/{year}")
+async def get_year_summary(
+    year: int = 2026,
+    current_user = Depends(get_current_user),
+):
+    """Retorna resumo anual para declaração de IR."""
+    pass
+
+@router.post("/tax/record-sale")
+async def record_actual_sale(
+    sale: SaleTransactionSchema,
+    current_user = Depends(get_current_user),
+):
+    """Registra uma venda real (para controle de prejuízo e DARF)."""
+    pass
+
+@router.patch("/tax/darf/{record_id}/mark-paid")
+async def mark_darf_paid(
+    record_id: UUID,
+    paid_date: date,
+    current_user = Depends(get_current_user),
+):
+    """Marca uma DARF como paga."""
+    pass
+```
+
+---
+
+## 9. Prompt de UI — Componentes Fiscais
+
+Adicionar ao prompt de design do frontend:
+
+### Card Fiscal na Recomendação (Página Detalhe do Ativo)
+
+Aparece SOMENTE quando a recomendação é RETIRAR ou REBALANCEAR:
+
+```
+┌────────────────────────────────────────────────┐
+│  💰 Impacto Fiscal Estimado                    │
+│                                                │
+│  Lucro Bruto          R$ 8.200,00  (+25,2%)    │
+│  IR Estimado         -R$ 1.230,00  (15%)       │
+│  ─────────────────────────────────────────      │
+│  Lucro Líquido        R$ 6.970,00  (+21,4%)    │
+│                                                │
+│  ℹ Vendas de ações no mês: R$ 12.500/20.000   │
+│  ⚡ Se vender até 92 unidades (R$ 7.500),      │
+│     a operação fica ISENTA de IR.              │
+│                                                │
+│  ⚠️ Estimativa. Consulte um contador.           │
+└────────────────────────────────────────────────┘
+```
+
+- Fundo escuro com borda esquerda accent (4px)
+- Números em JetBrains Mono
+- IR em coral, lucro líquido em verde
+- Barra de progresso fina mostrando R$ vendidos / R$ 20.000 no mês
+- Sugestão de otimização em destaque com ícone de raio
+
+### Página 9: Painel Fiscal
+
+**Header:**
+- Título "Painel Fiscal" em Fraunces 32px
+- Banner permanente cinza: "Cálculos tributários são estimativas. Consulte um profissional."
+
+**Card "Resumo do Mês" (largura total):**
+- Barra horizontal segmentada mostrando vendas por classe:
+  - Ações: R$ X / R$ 20.000 (com marca de isenção)
+  - Cripto: R$ X / R$ 35.000
+  - FIIs: R$ X (sem isenção)
+- Se dentro da isenção: verde. Se ultrapassou: coral.
+
+**Card "DARF do Mês":**
+- Se há imposto a pagar:
+  - Valor em destaque JetBrains Mono 32px
+  - Código DARF, período de apuração, vencimento
+  - Badge: "A pagar" (coral) ou "Pago" (verde)
+  - Botão: "Marcar como pago"
+- Se não há imposto: "Nenhuma DARF devida este mês" em cinza
+
+**Card "Prejuízo Acumulado":**
+- 4 blocos inline: Swing Trade | Day Trade | FIIs | Cripto
+- Cada bloco: saldo em JetBrains Mono (negativo em coral = tem prejuízo para compensar, zero em cinza)
+- Tooltip explica: "Prejuízo pode ser compensado com lucros futuros do mesmo tipo"
+
+**Card "Sugestões de Otimização":**
+- Lista de cards com sugestões do TaxOptimizer
+- Cada sugestão: ícone + título + descrição + "Economia estimada: R$ X"
+- Badge de urgência: "Agora" (coral), "Este mês" (âmbar), "Este trimestre" (cinza)
+
+**Card "Histórico Mensal":**
+- Tabela: Mês | Vendas Totais | Lucro Tributável | IR Pago | DARF Status
+- Últimos 12 meses
+- Click no mês abre modal com detalhamento
+
+**Card "Simulador de Venda":**
+- Select: Ativo
+- Input: Quantidade
+- Input: Preço de venda (pré-preenchido com cotação atual)
+- Botão: "Simular"
+- Resultado inline: lucro bruto, IR, lucro líquido, isento ou não
+
+---
+
+## 10. Aviso Legal — Obrigatório
+
+Em TODA tela que exibir dados fiscais, incluir footer fixo:
+
+```
+Estimativas tributárias para fins informativos.
+Não constituem assessoria fiscal, contábil ou jurídica.
+Consulte um contador ou consultor tributário para sua declaração de IR.
+```
+
+Estilo: texto 10px, cinza (#71717A), centralizado, padding 8px, borda top 1px `rgba(255,255,255,0.06)`.
+
+---
+
+## Resumo das Mudanças
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Tributação | Não existia | Cálculo completo para ações, FIIs, ETFs, cripto, renda fixa |
+| Isenções | Não consideradas | R$ 20k/mês ações, R$ 35k/mês cripto, LCI/LCA/CRI/CRA isentos |
+| Compensação de prejuízo | Não existia | Rastreamento por tipo (swing, day trade, FII, cripto) |
+| DARF | Não existia | Cálculo mensal com código, vencimento e controle de pagamento |
+| Impacto na recomendação | Não considerado | Lucro líquido pós-IR mostrado, pode alterar recomendação |
+| Otimização fiscal | Não existia | Tax loss harvesting, split de vendas, alerta de isenção |
+| Tabela regressiva RF | Não existia | Alíquota por prazo (22,5% → 15%) com alerta de espera |
+| Simulador | Não existia | Simulação de venda com cálculo de IR em tempo real |
+| Aviso legal | Não existia | Disclaimer obrigatório em toda tela fiscal |
+| UI | Não existia | Página dedicada + card fiscal na recomendação + simulador |
+
+---
+
+## Resumo Final — Todas as 8 Melhorias
+
+| # | Melhoria | O que resolve |
+|---|---|---|
+| 1 | Motor de Recomendação Adaptativo | Pesos e indicadores diferentes por classe de ativo |
+| 2 | Backtesting | Valida se as recomendações realmente funcionam |
+| 3 | Correlação e Concentração | Analisa a carteira como um todo, não ativo por ativo |
+| 4 | Event Bus + WebSocket | Dados em tempo real, alertas instantâneos |
+| 5 | Gestão de Risco (VaR, Monte Carlo) | Quantifica quanto pode perder em cenários reais |
+| 6 | Market Data Resiliente | Nunca fica sem dados, múltiplas fontes com fallback |
+| 7 | Regras Customizáveis | Usuário controla decisões sem escrever código |
+| 8 | Tributação Brasileira | Lucro líquido real pós-imposto em cada recomendação |
