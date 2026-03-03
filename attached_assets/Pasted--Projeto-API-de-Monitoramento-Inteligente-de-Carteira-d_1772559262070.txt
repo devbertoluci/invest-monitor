@@ -1,0 +1,353 @@
+# Projeto: API de Monitoramento Inteligente de Carteira de Investimentos
+
+## Visão Geral
+Crie uma API REST completa em Python (FastAPI) que monitora uma carteira de investimentos em tempo real e gera recomendações automáticas de MANTER ou RETIRAR capital, baseando-se em indicadores técnicos, fundamentalistas e de sentimento de mercado.
+
+---
+
+## Stack Tecnológica
+- **Backend:** Python 3.11+ com FastAPI
+- **Banco de Dados:** PostgreSQL (usar SQLAlchemy como ORM)
+- **Cache:** Redis para cache de cotações e rate limiting
+- **Task Queue:** Celery com Redis como broker (para jobs de monitoramento periódico)
+- **Dados de Mercado:** yfinance (Yahoo Finance) + API da CoinGecko (para cripto)
+- **Autenticação:** JWT (JSON Web Tokens)
+- **Documentação:** Swagger/OpenAPI (nativo do FastAPI)
+- **Containerização:** Docker + Docker Compose
+
+---
+
+## Estrutura do Projeto
+```
+project/
+├── app/
+│   ├── __init__.py
+│   ├── main.py                  # Entry point FastAPI
+│   ├── config.py                # Variáveis de ambiente e configuração
+│   ├── database.py              # Conexão com banco de dados
+│   ├── models/
+│   │   ├── __init__.py
+│   │   ├── user.py              # Modelo de usuário
+│   │   ├── portfolio.py         # Modelo da carteira
+│   │   ├── asset.py             # Modelo de ativos
+│   │   ├── transaction.py       # Modelo de transações
+│   │   └── alert.py             # Modelo de alertas
+│   ├── schemas/
+│   │   ├── __init__.py
+│   │   ├── user.py
+│   │   ├── portfolio.py
+│   │   ├── asset.py
+│   │   └── recommendation.py
+│   ├── routers/
+│   │   ├── __init__.py
+│   │   ├── auth.py              # Rotas de autenticação
+│   │   ├── portfolio.py         # Rotas da carteira
+│   │   ├── assets.py            # Rotas de ativos
+│   │   ├── recommendations.py   # Rotas de recomendações
+│   │   ├── alerts.py            # Rotas de alertas
+│   │   └── dashboard.py         # Rotas do dashboard
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── market_data.py       # Serviço de dados de mercado
+│   │   ├── technical_analysis.py # Análise técnica (RSI, MACD, Bollinger, etc.)
+│   │   ├── fundamental_analysis.py # Análise fundamentalista (P/L, ROE, etc.)
+│   │   ├── sentiment_analysis.py   # Análise de sentimento (Fear & Greed, notícias)
+│   │   ├── recommendation_engine.py # Motor de recomendações (MANTER/RETIRAR)
+│   │   ├── risk_calculator.py      # Calculadora de risco (Sharpe, Drawdown, VaR)
+│   │   └── notification.py         # Serviço de notificações (email/webhook)
+│   ├── tasks/
+│   │   ├── __init__.py
+│   │   └── monitoring.py        # Tasks periódicas do Celery
+│   └── utils/
+│       ├── __init__.py
+│       ├── helpers.py
+│       └── constants.py
+├── tests/
+│   ├── test_portfolio.py
+│   ├── test_recommendations.py
+│   └── test_analysis.py
+├── alembic/                     # Migrations
+├── docker-compose.yml
+├── Dockerfile
+├── requirements.txt
+├── .env.example
+└── README.md
+```
+
+---
+
+## Modelos de Dados (PostgreSQL)
+
+### Users
+- id (UUID, PK)
+- email (string, unique)
+- hashed_password (string)
+- name (string)
+- risk_profile (enum: CONSERVADOR, MODERADO, AGRESSIVO)
+- notification_preferences (JSON: email, webhook_url, telegram_chat_id)
+- created_at, updated_at
+
+### Portfolios
+- id (UUID, PK)
+- user_id (FK -> Users)
+- name (string)
+- description (string, nullable)
+- total_invested (decimal)
+- current_value (decimal)
+- overall_return_pct (decimal)
+- last_analyzed_at (datetime)
+- created_at, updated_at
+
+### Assets
+- id (UUID, PK)
+- portfolio_id (FK -> Portfolios)
+- ticker (string) — ex: "PETR4.SA", "AAPL", "BTC"
+- asset_type (enum: ACAO_BR, ACAO_US, FII, CRIPTO, RENDA_FIXA, ETF)
+- quantity (decimal)
+- average_price (decimal)
+- current_price (decimal)
+- total_invested (decimal)
+- current_value (decimal)
+- return_pct (decimal)
+- last_recommendation (enum: MANTER, RETIRAR, REBALANCEAR)
+- recommendation_confidence (decimal 0-100)
+- recommendation_reasons (JSON array de strings)
+- last_updated_at (datetime)
+
+### Transactions
+- id (UUID, PK)
+- asset_id (FK -> Assets)
+- type (enum: COMPRA, VENDA)
+- quantity (decimal)
+- price (decimal)
+- total_value (decimal)
+- executed_at (datetime)
+
+### Alerts
+- id (UUID, PK)
+- user_id (FK -> Users)
+- asset_id (FK -> Assets)
+- alert_type (enum: PRICE_TARGET, STOP_LOSS, TAKE_PROFIT, RECOMMENDATION_CHANGE)
+- condition (JSON)
+- is_triggered (bool)
+- triggered_at (datetime, nullable)
+- message (string)
+- created_at
+
+---
+
+## Endpoints da API
+
+### Auth
+- `POST /api/v1/auth/register` — Criar conta
+- `POST /api/v1/auth/login` — Login (retorna JWT)
+- `POST /api/v1/auth/refresh` — Refresh token
+- `GET /api/v1/auth/me` — Dados do usuário logado
+
+### Portfolio
+- `POST /api/v1/portfolios` — Criar carteira
+- `GET /api/v1/portfolios` — Listar carteiras do usuário
+- `GET /api/v1/portfolios/{id}` — Detalhes de uma carteira
+- `GET /api/v1/portfolios/{id}/summary` — Resumo com métricas consolidadas
+- `DELETE /api/v1/portfolios/{id}` — Deletar carteira
+
+### Assets
+- `POST /api/v1/portfolios/{id}/assets` — Adicionar ativo à carteira
+- `GET /api/v1/portfolios/{id}/assets` — Listar ativos da carteira
+- `PUT /api/v1/assets/{id}` — Atualizar ativo
+- `DELETE /api/v1/assets/{id}` — Remover ativo
+- `POST /api/v1/assets/{id}/transactions` — Registrar compra/venda
+
+### Recommendations (CORE)
+- `GET /api/v1/portfolios/{id}/recommendations` — Recomendações para todos os ativos
+- `GET /api/v1/assets/{id}/recommendation` — Recomendação detalhada de 1 ativo
+- `POST /api/v1/portfolios/{id}/analyze` — Forçar reanálise completa
+- `GET /api/v1/portfolios/{id}/risk-report` — Relatório de risco da carteira
+
+### Alerts
+- `POST /api/v1/alerts` — Criar alerta
+- `GET /api/v1/alerts` — Listar alertas
+- `DELETE /api/v1/alerts/{id}` — Remover alerta
+
+### Dashboard
+- `GET /api/v1/dashboard` — Visão geral (todas as carteiras, retorno total, alertas)
+- `GET /api/v1/dashboard/performance` — Gráfico de performance (30d, 90d, 1a, tudo)
+
+---
+
+## Motor de Recomendações (Lógica Central)
+
+O sistema deve calcular um SCORE de 0 a 100 para cada ativo, combinando 3 pilares:
+
+### 1. Análise Técnica (Peso: 40%)
+Calcular e interpretar:
+- **RSI (14 períodos):** RSI > 70 = sobrecomprado (sinal de venda), RSI < 30 = sobrevendido (sinal de compra)
+- **MACD:** Cruzamento da linha MACD com a linha de sinal (bearish cross = venda, bullish cross = compra)
+- **Médias Móveis:** Cruzamento MM20 x MM50 (death cross / golden cross)
+- **Bandas de Bollinger:** Preço acima da banda superior = sobrecomprado, abaixo da inferior = sobrevendido
+- **Volume:** Volume crescente em queda = pressão vendedora
+
+### 2. Análise Fundamentalista (Peso: 35%)
+Consultar e avaliar:
+- **P/L (Preço/Lucro):** Comparar com média do setor
+- **P/VP (Preço/Valor Patrimonial):** Abaixo de 1 pode indicar desconto
+- **ROE:** Retorno sobre patrimônio líquido
+- **Dividend Yield:** Rendimento de dividendos
+- **Dívida/Patrimônio:** Nível de endividamento
+- **Crescimento de receita:** Tendência dos últimos 4 trimestres
+
+### 3. Análise de Sentimento e Contexto (Peso: 25%)
+- **Fear & Greed Index** (para cripto: API Alternative.me)
+- **Tendência geral do mercado:** Ibovespa / S&P 500 em alta ou baixa
+- **Volatilidade:** Calcular desvio padrão dos retornos (alta volatilidade = mais risco)
+- **Correlação com benchmark:** Ativo descolou muito do índice?
+
+### Regras de Decisão
+```python
+score = (technical_score * 0.40) + (fundamental_score * 0.35) + (sentiment_score * 0.25)
+
+if score >= 65:
+    recommendation = "MANTER"
+    confidence = score
+elif score <= 35:
+    recommendation = "RETIRAR"
+    confidence = 100 - score
+else:
+    recommendation = "REBALANCEAR"
+    confidence = 50 + abs(score - 50)
+```
+
+Ajustar pesos conforme o risk_profile do usuário:
+- CONSERVADOR: técnica 30%, fundamentalista 45%, sentimento 25%
+- MODERADO: técnica 40%, fundamentalista 35%, sentimento 25%
+- AGRESSIVO: técnica 50%, fundamentalista 25%, sentimento 25%
+
+### Regras de Stop Loss e Take Profit automáticos
+- Se o ativo caiu mais de 15% do preço médio → RETIRAR (urgente)
+- Se o ativo subiu mais de 50% do preço médio → sugerir realização parcial de lucro
+- Se o ativo está com retorno negativo há mais de 6 meses → RETIRAR
+- Se dividendos caíram mais de 30% no último ano → RETIRAR (para FIIs)
+
+---
+
+## Monitoramento Periódico (Celery Tasks)
+
+### Task: `update_market_data`
+- Frequência: A cada 15 minutos durante horário de mercado (10h-18h BRT)
+- Ação: Atualizar cotações de todos os ativos de todas as carteiras
+
+### Task: `run_analysis`
+- Frequência: 1x por dia às 19h (após fechamento do mercado)
+- Ação: Rodar o motor de recomendações para todos os ativos
+
+### Task: `check_alerts`
+- Frequência: A cada 5 minutos
+- Ação: Verificar se algum alerta foi disparado e notificar o usuário
+
+### Task: `send_daily_report`
+- Frequência: 1x por dia às 20h
+- Ação: Enviar email/webhook com resumo do dia (retornos, recomendações mudadas)
+
+---
+
+## Notificações
+
+Implementar 3 canais:
+1. **Email** (via SMTP ou SendGrid)
+2. **Webhook** (POST para URL configurada pelo usuário com payload JSON)
+3. **Telegram Bot** (opcional, via python-telegram-bot)
+
+Eventos que geram notificação:
+- Mudança de recomendação (ex: MANTER → RETIRAR)
+- Alerta de preço atingido
+- Stop loss automático disparado
+- Relatório diário
+
+---
+
+## Segurança
+- Autenticação JWT com access token (15min) e refresh token (7 dias)
+- Rate limiting: 100 req/min por usuário (via Redis)
+- Validação de inputs com Pydantic
+- CORS configurável
+- Variáveis sensíveis em .env (nunca hardcoded)
+- Senhas hasheadas com bcrypt
+
+---
+
+## Formato de Resposta de Recomendação
+```json
+{
+  "asset": {
+    "ticker": "PETR4.SA",
+    "name": "Petrobras PN",
+    "type": "ACAO_BR",
+    "current_price": 38.50,
+    "average_price": 32.00,
+    "return_pct": 20.31,
+    "quantity": 100
+  },
+  "recommendation": {
+    "action": "MANTER",
+    "confidence": 78,
+    "score": 72.5,
+    "reasons": [
+      "RSI em 55 — zona neutra, sem sobrecompra",
+      "MACD com cruzamento bullish recente",
+      "P/L de 5.2 abaixo da média do setor (8.1)",
+      "Dividend Yield de 12.3% — acima da média",
+      "Tendência de alta do Ibovespa nos últimos 30 dias"
+    ],
+    "risks": [
+      "Alta correlação com preço do petróleo (Brent)",
+      "Volatilidade acima da média nos últimos 15 dias"
+    ],
+    "technical_score": 68,
+    "fundamental_score": 82,
+    "sentiment_score": 61
+  },
+  "stop_loss": {
+    "suggested_price": 27.20,
+    "distance_pct": -29.35
+  },
+  "take_profit": {
+    "suggested_price": 48.00,
+    "distance_pct": 24.68
+  },
+  "analyzed_at": "2026-03-03T19:00:00Z"
+}
+```
+
+---
+
+## Requisitos Não-Funcionais
+- Todas as respostas em português do Brasil
+- Timezone padrão: America/Sao_Paulo
+- Moeda padrão: BRL (suportar USD para ativos internacionais)
+- Logs estruturados (JSON) com loguru
+- Health check endpoint: `GET /health`
+- Testes unitários com pytest (cobertura mínima de 70%)
+- README.md completo com instruções de setup e exemplos de uso
+
+---
+
+## Variáveis de Ambiente (.env)
+```
+DATABASE_URL=postgresql://user:pass@localhost:5432/portfolio_monitor
+REDIS_URL=redis://localhost:6379/0
+JWT_SECRET_KEY=your-secret-key
+JWT_ALGORITHM=HS256
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=seu-email@gmail.com
+SMTP_PASSWORD=sua-senha-de-app
+TELEGRAM_BOT_TOKEN=opcional
+COINMARKETCAP_API_KEY=opcional
+```
+
+---
+
+## Instruções de Deploy
+- Configurar Docker Compose com serviços: app, postgres, redis, celery-worker, celery-beat
+- Migrations com Alembic (auto-generate)
+- Rodar em Replit com `uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload`
