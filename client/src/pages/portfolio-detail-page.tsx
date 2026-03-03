@@ -3,49 +3,158 @@ import { useQuery, useMutation } from "@tanstack/react-query";
 import { useParams, useLocation } from "wouter";
 import { authApiRequest } from "@/lib/auth";
 import { queryClient } from "@/lib/queryClient";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Progress } from "@/components/ui/progress";
 import { useToast } from "@/hooks/use-toast";
+import { formatCurrency, formatPercent, assetTypeLabel } from "@/lib/formatters";
+import { MetricCard } from "@/components/terminal/metric-card";
+import { RecommendationBadge } from "@/components/terminal/recommendation-badge";
+import { ScoreBar } from "@/components/terminal/score-bar";
+import { EmptyState } from "@/components/terminal/empty-state";
+import { DashboardSkeleton } from "@/components/terminal/skeleton-loader";
 import {
   Plus,
   ArrowLeft,
   Trash2,
-  TrendingUp,
-  TrendingDown,
-  Target,
-  ShieldAlert,
-  BarChart3,
   Loader2,
   Zap,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import type { Asset, AssetRecommendation } from "@shared/schema";
 
-function formatCurrency(val: number): string {
-  return new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(val);
+type FilterType = "ALL" | "ACAO_BR" | "ACAO_US" | "FII" | "CRIPTO" | "ETF" | "RENDA_FIXA";
+
+const filterTabs: { value: FilterType; label: string }[] = [
+  { value: "ALL", label: "Todos" },
+  { value: "ACAO_BR", label: "Acoes BR" },
+  { value: "ACAO_US", label: "Acoes US" },
+  { value: "FII", label: "FIIs" },
+  { value: "CRIPTO", label: "Cripto" },
+  { value: "ETF", label: "ETFs" },
+];
+
+function AssetRow({
+  asset,
+  recommendation,
+  onDelete,
+}: {
+  asset: Asset;
+  recommendation?: AssetRecommendation;
+  onDelete: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const ret = parseFloat(asset.returnPct || "0");
+  const curPrice = parseFloat(asset.currentPrice || "0");
+  const curValue = parseFloat(asset.currentValue || "0");
+  const qty = parseFloat(asset.quantity || "0");
+  const avgPrice = parseFloat(asset.averagePrice || "0");
+
+  return (
+    <div className="border-b border-border last:border-b-0" data-testid={`card-asset-${asset.ticker}`}>
+      <div
+        className="flex items-center gap-3 py-3 px-4 hover:bg-card/50 cursor-pointer transition-colors"
+        onClick={() => setExpanded(!expanded)}
+      >
+        <div className="flex items-center gap-3 flex-1 min-w-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-foreground">{asset.ticker}</span>
+              <span className="text-[10px] text-muted-foreground font-mono px-1.5 py-0.5 bg-muted rounded">
+                {assetTypeLabel(asset.assetType)}
+              </span>
+            </div>
+          </div>
+        </div>
+        <span className="text-xs font-mono text-muted-foreground w-12 text-right hidden sm:block">{qty}</span>
+        <span className="text-xs font-mono text-muted-foreground w-24 text-right hidden md:block">{formatCurrency(avgPrice)}</span>
+        <span className="text-xs font-mono text-foreground w-24 text-right hidden md:block">{formatCurrency(curPrice)}</span>
+        <span className={`text-xs font-mono font-medium w-16 text-right ${ret >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+          {formatPercent(ret)}
+        </span>
+        {asset.lastRecommendation && (
+          <RecommendationBadge variant={asset.lastRecommendation as "MANTER" | "RETIRAR" | "REBALANCEAR"} size="sm" />
+        )}
+        {expanded ? <ChevronUp className="w-4 h-4 text-muted-foreground" /> : <ChevronDown className="w-4 h-4 text-muted-foreground" />}
+      </div>
+
+      {expanded && (
+        <div className="px-4 pb-4 pt-1 bg-card/30">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+            <div className="space-y-3">
+              <div className="text-xs text-muted-foreground">
+                <span className="font-mono">Valor: {formatCurrency(curValue)}</span>
+                <span className="mx-2">|</span>
+                <span className="font-mono">{qty} un. a {formatCurrency(avgPrice)}</span>
+              </div>
+
+              {recommendation && (
+                <div className="space-y-3">
+                  <h4 className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Analise</h4>
+                  <ScoreBar label="Tecnica" value={recommendation.recommendation.technicalScore} />
+                  <ScoreBar label="Fundamentalista" value={recommendation.recommendation.fundamentalScore} />
+                  <ScoreBar label="Sentimento" value={recommendation.recommendation.sentimentScore} />
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              {recommendation && (
+                <>
+                  <div>
+                    <h4 className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium mb-2">Motivos</h4>
+                    <ul className="space-y-1.5">
+                      {recommendation.recommendation.reasons.slice(0, 3).map((r, i) => (
+                        <li key={i} className="flex items-start gap-2 text-xs text-foreground/80">
+                          <div className="w-1 h-1 rounded-sm bg-emerald-400 mt-1.5 flex-shrink-0" />
+                          {r}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  {recommendation.recommendation.risks.length > 0 && (
+                    <div>
+                      <h4 className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium mb-2">Riscos</h4>
+                      <ul className="space-y-1.5">
+                        {recommendation.recommendation.risks.slice(0, 3).map((r, i) => (
+                          <li key={i} className="flex items-start gap-2 text-xs text-foreground/80">
+                            <div className="w-1 h-1 rounded-sm bg-red-400 mt-1.5 flex-shrink-0" />
+                            {r}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 mt-4 pt-3 border-t border-border">
+            {recommendation && (
+              <div className="flex items-center gap-4 text-[11px] font-mono text-muted-foreground">
+                <span>SL: {formatCurrency(recommendation.stopLoss.suggestedPrice)} ({recommendation.stopLoss.distancePct.toFixed(1)}%)</span>
+                <span>TP: {formatCurrency(recommendation.takeProfit.suggestedPrice)} (+{recommendation.takeProfit.distancePct.toFixed(1)}%)</span>
+              </div>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ml-auto text-muted-foreground hover:text-red-400"
+              onClick={(e) => { e.stopPropagation(); onDelete(); }}
+              data-testid={`button-delete-asset-${asset.ticker}`}
+            >
+              <Trash2 className="w-3.5 h-3.5 mr-1" /> Remover
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
-
-const assetTypeLabels: Record<string, string> = {
-  ACAO_BR: "Acao BR",
-  ACAO_US: "Acao US",
-  FII: "FII",
-  CRIPTO: "Cripto",
-  RENDA_FIXA: "Renda Fixa",
-  ETF: "ETF",
-};
-
-const recColors: Record<string, string> = {
-  MANTER: "text-green-500",
-  RETIRAR: "text-red-500",
-  REBALANCEAR: "text-chart-4",
-};
 
 export default function PortfolioDetailPage() {
   const params = useParams<{ id: string }>();
@@ -56,6 +165,8 @@ export default function PortfolioDetailPage() {
   const [assetType, setAssetType] = useState("ACAO_BR");
   const [quantity, setQuantity] = useState("");
   const [averagePrice, setAveragePrice] = useState("");
+  const [filter, setFilter] = useState<FilterType>("ALL");
+  const [activeTab, setActiveTab] = useState<"assets" | "risk">("assets");
 
   const portfolioId = params.id;
 
@@ -67,7 +178,7 @@ export default function PortfolioDetailPage() {
     },
   });
 
-  const { data: recommendations, isLoading: loadingRecs } = useQuery<AssetRecommendation[]>({
+  const { data: recommendations } = useQuery<AssetRecommendation[]>({
     queryKey: ["/api/v1/portfolios", portfolioId, "recommendations"],
     queryFn: async () => {
       const res = await authApiRequest("GET", `/api/v1/portfolios/${portfolioId}/recommendations`);
@@ -102,9 +213,9 @@ export default function PortfolioDetailPage() {
       setTicker("");
       setQuantity("");
       setAveragePrice("");
-      toast({ title: "Sucesso", description: "Ativo adicionado!" });
+      toast({ title: "Ativo adicionado" });
     },
-    onError: (err: any) => {
+    onError: (err: Error) => {
       toast({ title: "Erro", description: err.message, variant: "destructive" });
     },
   });
@@ -118,7 +229,7 @@ export default function PortfolioDetailPage() {
       queryClient.invalidateQueries({ queryKey: ["/api/v1/portfolios", portfolioId, "recommendations"] });
       queryClient.invalidateQueries({ queryKey: ["/api/v1/portfolios", portfolioId, "risk-report"] });
       queryClient.invalidateQueries({ queryKey: ["/api/v1/dashboard"] });
-      toast({ title: "Sucesso", description: "Ativo removido" });
+      toast({ title: "Ativo removido" });
     },
   });
 
@@ -131,49 +242,47 @@ export default function PortfolioDetailPage() {
       queryClient.invalidateQueries({ queryKey: ["/api/v1/portfolios", portfolioId, "summary"] });
       queryClient.invalidateQueries({ queryKey: ["/api/v1/portfolios", portfolioId, "recommendations"] });
       queryClient.invalidateQueries({ queryKey: ["/api/v1/portfolios", portfolioId, "risk-report"] });
-      toast({ title: "Analise concluida", description: "Recomendacoes atualizadas com sucesso!" });
+      toast({ title: "Analise concluida", description: "Recomendacoes atualizadas." });
     },
   });
 
-  if (loadingPortfolio) {
-    return (
-      <div className="p-6 space-y-6 max-w-7xl mx-auto">
-        <Skeleton className="h-8 w-64" />
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {[1, 2, 3].map((i) => <Skeleton key={i} className="h-24" />)}
-        </div>
-      </div>
-    );
-  }
+  if (loadingPortfolio) return <DashboardSkeleton />;
 
   const assetsList: Asset[] = portfolio?.assets || [];
   const totalInvested = parseFloat(portfolio?.totalInvested || "0");
   const currentValue = parseFloat(portfolio?.currentValue || "0");
   const returnPct = parseFloat(portfolio?.overallReturnPct || "0");
+  const filteredAssets = filter === "ALL" ? assetsList : assetsList.filter((a) => a.assetType === filter);
+
+  const recMap = new Map<string, AssetRecommendation>();
+  recommendations?.forEach((r) => recMap.set(r.asset.ticker, r));
 
   return (
-    <div className="p-6 space-y-6 max-w-7xl mx-auto">
+    <div className="p-6 lg:p-10 max-w-7xl mx-auto space-y-8">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-3">
-          <Button size="icon" variant="ghost" onClick={() => navigate("/portfolios")} data-testid="button-back">
+          <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate("/portfolios")} data-testid="button-back">
             <ArrowLeft className="w-4 h-4" />
           </Button>
-          <div>
-            <h1 className="text-2xl font-bold text-foreground" data-testid="text-portfolio-name">{portfolio?.name}</h1>
-            {portfolio?.description && (
-              <p className="text-sm text-muted-foreground">{portfolio.description}</p>
-            )}
-          </div>
+          <h1 className="text-2xl font-serif font-semibold text-foreground" data-testid="text-portfolio-name">
+            {portfolio?.name}
+          </h1>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <Button variant="secondary" onClick={() => analyzeMutation.mutate()} disabled={analyzeMutation.isPending} data-testid="button-analyze">
-            {analyzeMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <Zap className="w-4 h-4 mr-2" />}
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => analyzeMutation.mutate()}
+            disabled={analyzeMutation.isPending}
+            data-testid="button-analyze"
+          >
+            {analyzeMutation.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" /> : <Zap className="w-3.5 h-3.5 mr-1.5" />}
             Analisar
           </Button>
           <Dialog open={addOpen} onOpenChange={setAddOpen}>
             <DialogTrigger asChild>
-              <Button data-testid="button-add-asset">
-                <Plus className="w-4 h-4 mr-2" />
+              <Button size="sm" data-testid="button-add-asset">
+                <Plus className="w-3.5 h-3.5 mr-1.5" />
                 Adicionar Ativo
               </Button>
             </DialogTrigger>
@@ -182,20 +291,21 @@ export default function PortfolioDetailPage() {
                 <DialogTitle>Adicionar Ativo</DialogTitle>
               </DialogHeader>
               <form onSubmit={(e) => { e.preventDefault(); addAssetMutation.mutate(); }} className="space-y-4">
-                <div className="space-y-2">
-                  <Label>Ticker</Label>
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">Ticker</Label>
                   <Input
                     placeholder="Ex: PETR4.SA, AAPL, BTC"
                     value={ticker}
                     onChange={(e) => setTicker(e.target.value)}
                     required
+                    className="bg-card"
                     data-testid="input-ticker"
                   />
                 </div>
-                <div className="space-y-2">
-                  <Label>Tipo de Ativo</Label>
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">Tipo de Ativo</Label>
                   <Select value={assetType} onValueChange={setAssetType}>
-                    <SelectTrigger data-testid="select-asset-type">
+                    <SelectTrigger className="bg-card" data-testid="select-asset-type">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -208,30 +318,14 @@ export default function PortfolioDetailPage() {
                     </SelectContent>
                   </Select>
                 </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <Label>Quantidade</Label>
-                    <Input
-                      type="number"
-                      step="any"
-                      placeholder="100"
-                      value={quantity}
-                      onChange={(e) => setQuantity(e.target.value)}
-                      required
-                      data-testid="input-quantity"
-                    />
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs text-muted-foreground">Quantidade</Label>
+                    <Input type="number" step="any" placeholder="100" value={quantity} onChange={(e) => setQuantity(e.target.value)} required className="bg-card" data-testid="input-quantity" />
                   </div>
-                  <div className="space-y-2">
-                    <Label>Preco Medio (R$)</Label>
-                    <Input
-                      type="number"
-                      step="any"
-                      placeholder="32.50"
-                      value={averagePrice}
-                      onChange={(e) => setAveragePrice(e.target.value)}
-                      required
-                      data-testid="input-average-price"
-                    />
+                  <div className="space-y-1.5">
+                    <Label className="text-xs text-muted-foreground">Preco Medio (R$)</Label>
+                    <Input type="number" step="any" placeholder="32.50" value={averagePrice} onChange={(e) => setAveragePrice(e.target.value)} required className="bg-card" data-testid="input-average-price" />
                   </div>
                 </div>
                 <Button type="submit" className="w-full" disabled={addAssetMutation.isPending} data-testid="button-submit-asset">
@@ -243,271 +337,134 @@ export default function PortfolioDetailPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground mb-1">Total Investido</p>
-            <p className="text-xl font-bold text-foreground">{formatCurrency(totalInvested)}</p>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground mb-1">Valor Atual</p>
-            <p className="text-xl font-bold text-foreground">{formatCurrency(currentValue)}</p>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground mb-1">Retorno</p>
-            <div className="flex items-center gap-2">
-              <p className={`text-xl font-bold ${returnPct >= 0 ? "text-green-500" : "text-red-500"}`}>
-                {returnPct >= 0 ? "+" : ""}{returnPct.toFixed(2)}%
-              </p>
-              {returnPct >= 0 ? <TrendingUp className="w-5 h-5 text-green-500" /> : <TrendingDown className="w-5 h-5 text-red-500" />}
-            </div>
-          </CardContent>
-        </Card>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 py-4 border-y border-border">
+        <MetricCard label="Valor Total" value={formatCurrency(currentValue)} />
+        <MetricCard label="Investido" value={formatCurrency(totalInvested)} />
+        <MetricCard
+          label="Retorno R$"
+          value={formatCurrency(currentValue - totalInvested)}
+          changeType={returnPct >= 0 ? "positive" : "negative"}
+        />
+        <MetricCard
+          label="Retorno %"
+          value={formatPercent(returnPct)}
+          changeType={returnPct >= 0 ? "positive" : "negative"}
+        />
       </div>
 
-      <Tabs defaultValue="assets" className="w-full">
-        <TabsList>
-          <TabsTrigger value="assets" data-testid="tab-assets">Ativos ({assetsList.length})</TabsTrigger>
-          <TabsTrigger value="recommendations" data-testid="tab-recommendations">Recomendacoes</TabsTrigger>
-          <TabsTrigger value="risk" data-testid="tab-risk">Risco</TabsTrigger>
-        </TabsList>
+      <div className="flex items-center gap-1 border-b border-border">
+        <button
+          className={`px-4 py-2.5 text-xs font-medium transition-colors ${activeTab === "assets" ? "text-foreground border-b-2 border-primary" : "text-muted-foreground hover:text-foreground"}`}
+          onClick={() => setActiveTab("assets")}
+          data-testid="tab-assets"
+        >
+          Ativos ({assetsList.length})
+        </button>
+        <button
+          className={`px-4 py-2.5 text-xs font-medium transition-colors ${activeTab === "risk" ? "text-foreground border-b-2 border-primary" : "text-muted-foreground hover:text-foreground"}`}
+          onClick={() => setActiveTab("risk")}
+          data-testid="tab-risk"
+        >
+          Risco
+        </button>
+      </div>
 
-        <TabsContent value="assets" className="mt-4">
-          {assetsList.length === 0 ? (
-            <Card>
-              <CardContent className="py-12 text-center">
-                <BarChart3 className="w-12 h-12 text-muted-foreground mx-auto mb-3" />
-                <h3 className="text-base font-semibold text-foreground mb-1">Nenhum ativo</h3>
-                <p className="text-sm text-muted-foreground mb-4">Adicione ativos para comecar a monitorar</p>
-                <Button onClick={() => setAddOpen(true)}>
-                  <Plus className="w-4 h-4 mr-2" /> Adicionar Ativo
-                </Button>
-              </CardContent>
-            </Card>
+      {activeTab === "assets" && (
+        <>
+          <div className="flex items-center gap-1 flex-wrap">
+            {filterTabs.map((tab) => (
+              <button
+                key={tab.value}
+                className={`px-3 py-1.5 text-[11px] font-medium rounded-md transition-colors ${
+                  filter === tab.value
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground hover:bg-muted"
+                }`}
+                onClick={() => setFilter(tab.value)}
+                data-testid={`filter-${tab.value.toLowerCase()}`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {filteredAssets.length === 0 ? (
+            <EmptyState
+              title="Nenhum ativo"
+              description="Adicione ativos para comecar a monitorar sua carteira."
+              actionLabel="Adicionar Ativo"
+              onAction={() => setAddOpen(true)}
+            />
           ) : (
-            <div className="space-y-3">
-              {assetsList.map((asset) => {
-                const ret = parseFloat(asset.returnPct || "0");
-                const curPrice = parseFloat(asset.currentPrice || "0");
-                const curValue = parseFloat(asset.currentValue || "0");
-                const qty = parseFloat(asset.quantity || "0");
-                return (
-                  <Card key={asset.id} data-testid={`card-asset-${asset.ticker}`}>
-                    <CardContent className="p-4">
-                      <div className="flex items-center justify-between gap-3 flex-wrap">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className={`w-10 h-10 rounded-md flex items-center justify-center flex-shrink-0 ${ret >= 0 ? "bg-green-500/10" : "bg-red-500/10"}`}>
-                            {ret >= 0 ? <TrendingUp className="w-5 h-5 text-green-500" /> : <TrendingDown className="w-5 h-5 text-red-500" />}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <p className="font-semibold text-foreground">{asset.ticker}</p>
-                              <Badge variant="secondary" className="text-[10px]">{assetTypeLabels[asset.assetType] || asset.assetType}</Badge>
-                              {asset.lastRecommendation && (
-                                <Badge variant="outline" className={`text-[10px] ${recColors[asset.lastRecommendation] || ""}`}>
-                                  {asset.lastRecommendation}
-                                </Badge>
-                              )}
-                            </div>
-                            <p className="text-xs text-muted-foreground mt-0.5">
-                              {qty} un. a {formatCurrency(parseFloat(asset.averagePrice || "0"))} (media)
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-4">
-                          <div className="text-right">
-                            <p className="text-sm font-semibold text-foreground">{formatCurrency(curValue)}</p>
-                            <p className={`text-xs font-medium ${ret >= 0 ? "text-green-500" : "text-red-500"}`}>
-                              {ret >= 0 ? "+" : ""}{ret.toFixed(2)}%
-                            </p>
-                          </div>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            onClick={() => deleteAssetMutation.mutate(asset.id)}
-                            data-testid={`button-delete-asset-${asset.ticker}`}
-                          >
-                            <Trash2 className="w-4 h-4 text-muted-foreground" />
-                          </Button>
-                        </div>
-                      </div>
-                    </CardContent>
-                  </Card>
-                );
-              })}
-            </div>
-          )}
-        </TabsContent>
-
-        <TabsContent value="recommendations" className="mt-4">
-          {loadingRecs ? (
-            <div className="space-y-3">
-              {[1, 2, 3].map((i) => <Skeleton key={i} className="h-40" />)}
-            </div>
-          ) : !recommendations || recommendations.length === 0 ? (
-            <Card>
-              <CardContent className="py-12 text-center">
-                <Target className="w-12 h-12 text-muted-foreground mx-auto mb-3" />
-                <h3 className="text-base font-semibold text-foreground mb-1">Sem recomendacoes</h3>
-                <p className="text-sm text-muted-foreground">Adicione ativos e clique em Analisar</p>
-              </CardContent>
-            </Card>
-          ) : (
-            <div className="space-y-4">
-              {recommendations.map((rec, idx) => (
-                <Card key={idx} data-testid={`card-recommendation-${rec.asset.ticker}`}>
-                  <CardContent className="p-5 space-y-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2 mb-1 flex-wrap">
-                          <h3 className="font-semibold text-foreground text-lg">{rec.asset.ticker}</h3>
-                          <Badge variant="secondary">{assetTypeLabels[rec.asset.type] || rec.asset.type}</Badge>
-                        </div>
-                        <p className="text-sm text-muted-foreground">
-                          {formatCurrency(rec.asset.currentPrice)} | {rec.asset.quantity} un.
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <Badge
-                          variant={rec.recommendation.action === "MANTER" ? "default" : rec.recommendation.action === "RETIRAR" ? "destructive" : "secondary"}
-                          className="text-sm px-3 py-1"
-                        >
-                          {rec.recommendation.action}
-                        </Badge>
-                        <p className="text-xs text-muted-foreground mt-1">
-                          Confianca: {rec.recommendation.confidence}%
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <p className="text-xs text-muted-foreground mb-1">Tecnica</p>
-                        <Progress value={rec.recommendation.technicalScore} className="h-2" />
-                        <p className="text-xs font-medium text-foreground mt-1">{rec.recommendation.technicalScore}/100</p>
-                      </div>
-                      <div>
-                        <p className="text-xs text-muted-foreground mb-1">Fundamentalista</p>
-                        <Progress value={rec.recommendation.fundamentalScore} className="h-2" />
-                        <p className="text-xs font-medium text-foreground mt-1">{rec.recommendation.fundamentalScore}/100</p>
-                      </div>
-                      <div>
-                        <p className="text-xs text-muted-foreground mb-1">Sentimento</p>
-                        <Progress value={rec.recommendation.sentimentScore} className="h-2" />
-                        <p className="text-xs font-medium text-foreground mt-1">{rec.recommendation.sentimentScore}/100</p>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <p className="text-xs font-medium text-foreground mb-2 flex items-center gap-1">
-                          <TrendingUp className="w-3 h-3 text-green-500" /> Razoes
-                        </p>
-                        <ul className="space-y-1">
-                          {rec.recommendation.reasons.slice(0, 4).map((r, i) => (
-                            <li key={i} className="text-xs text-muted-foreground leading-relaxed">- {r}</li>
-                          ))}
-                        </ul>
-                      </div>
-                      <div>
-                        <p className="text-xs font-medium text-foreground mb-2 flex items-center gap-1">
-                          <ShieldAlert className="w-3 h-3 text-red-500" /> Riscos
-                        </p>
-                        {rec.recommendation.risks.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">Nenhum risco identificado</p>
-                        ) : (
-                          <ul className="space-y-1">
-                            {rec.recommendation.risks.slice(0, 4).map((r, i) => (
-                              <li key={i} className="text-xs text-muted-foreground leading-relaxed">- {r}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-6 text-xs text-muted-foreground pt-2 border-t border-border">
-                      <span>Stop Loss: {formatCurrency(rec.stopLoss.suggestedPrice)} ({rec.stopLoss.distancePct.toFixed(1)}%)</span>
-                      <span>Take Profit: {formatCurrency(rec.takeProfit.suggestedPrice)} ({rec.takeProfit.distancePct > 0 ? "+" : ""}{rec.takeProfit.distancePct.toFixed(1)}%)</span>
-                    </div>
-                  </CardContent>
-                </Card>
+            <div className="rounded-lg border border-border overflow-hidden">
+              <div className="hidden md:flex items-center gap-3 px-4 py-2 bg-muted/30 text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+                <span className="flex-1">Ativo</span>
+                <span className="w-12 text-right">Qtd</span>
+                <span className="w-24 text-right">PM</span>
+                <span className="w-24 text-right">Atual</span>
+                <span className="w-16 text-right">Ret%</span>
+                <span className="w-24 text-center">Rec</span>
+                <span className="w-4" />
+              </div>
+              {filteredAssets.map((asset) => (
+                <AssetRow
+                  key={asset.id}
+                  asset={asset}
+                  recommendation={recMap.get(asset.ticker)}
+                  onDelete={() => deleteAssetMutation.mutate(asset.id)}
+                />
               ))}
             </div>
           )}
-        </TabsContent>
+        </>
+      )}
 
-        <TabsContent value="risk" className="mt-4">
+      {activeTab === "risk" && (
+        <div className="space-y-6">
           {!riskReport ? (
-            <Card>
-              <CardContent className="py-12 text-center">
-                <ShieldAlert className="w-12 h-12 text-muted-foreground mx-auto mb-3" />
-                <p className="text-sm text-muted-foreground">Adicione ativos para gerar relatorio de risco</p>
-              </CardContent>
-            </Card>
+            <EmptyState
+              title="Sem dados de risco"
+              description="Adicione ativos e execute a analise para gerar o relatorio de risco."
+            />
           ) : (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Nivel de Risco</p>
-                    <Badge
-                      variant={riskReport.riskLevel === "BAIXO" ? "default" : riskReport.riskLevel === "ALTO" ? "destructive" : "secondary"}
-                      className="mt-1"
-                    >
-                      {riskReport.riskLevel}
-                    </Badge>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Retorno Medio</p>
-                    <p className={`text-lg font-bold ${riskReport.averageReturn >= 0 ? "text-green-500" : "text-red-500"}`}>
-                      {riskReport.averageReturn >= 0 ? "+" : ""}{riskReport.averageReturn}%
-                    </p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Volatilidade</p>
-                    <p className="text-lg font-bold text-foreground">{riskReport.volatility}%</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Sharpe Ratio</p>
-                    <p className="text-lg font-bold text-foreground">{riskReport.sharpeRatio}</p>
-                  </CardContent>
-                </Card>
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-6">
+                <div>
+                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Nivel</span>
+                  <p className={`text-lg font-semibold mt-1 ${
+                    riskReport.riskLevel === "BAIXO" ? "text-emerald-400" : riskReport.riskLevel === "ALTO" ? "text-red-400" : "text-amber-400"
+                  }`}>{riskReport.riskLevel}</p>
+                </div>
+                <div>
+                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Retorno Medio</span>
+                  <p className={`text-lg font-mono font-semibold mt-1 ${riskReport.averageReturn >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+                    {formatPercent(riskReport.averageReturn)}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Volatilidade</span>
+                  <p className="text-lg font-mono font-semibold mt-1">{riskReport.volatility}%</p>
+                </div>
+                <div>
+                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Sharpe Ratio</span>
+                  <p className="text-lg font-mono font-semibold mt-1">{riskReport.sharpeRatio}</p>
+                </div>
               </div>
 
               {riskReport.concentration && riskReport.concentration.length > 0 && (
-                <Card>
-                  <CardHeader className="pb-3">
-                    <CardTitle className="text-base">Concentracao por Tipo</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="space-y-3">
-                      {riskReport.concentration.map((c: any) => (
-                        <div key={c.type} className="space-y-1">
-                          <div className="flex items-center justify-between gap-2 text-sm">
-                            <span className="text-foreground">{assetTypeLabels[c.type] || c.type}</span>
-                            <span className="text-muted-foreground">{c.percentage}% ({formatCurrency(c.value)})</span>
-                          </div>
-                          <Progress value={c.percentage} className="h-2" />
-                        </div>
-                      ))}
-                    </div>
-                  </CardContent>
-                </Card>
+                <div>
+                  <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-4">Concentracao por Tipo</h3>
+                  <div className="space-y-3">
+                    {riskReport.concentration.map((c: { type: string; percentage: number; count: number }) => (
+                      <ScoreBar key={c.type} label={`${assetTypeLabel(c.type)} (${c.count})`} value={c.percentage} />
+                    ))}
+                  </div>
+                </div>
               )}
-            </div>
+            </>
           )}
-        </TabsContent>
-      </Tabs>
+        </div>
+      )}
     </div>
   );
 }

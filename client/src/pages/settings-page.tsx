@@ -1,0 +1,122 @@
+import { useState } from "react";
+import { useAuth } from "@/hooks/use-auth";
+import { useTheme } from "@/components/theme-provider";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { Moon, Sun } from "lucide-react";
+
+const riskProfiles = [
+  {
+    value: "CONSERVADOR",
+    label: "Conservador",
+    description: "Prioriza seguranca e preservacao de capital. Menor exposicao a risco.",
+  },
+  {
+    value: "MODERADO",
+    label: "Moderado",
+    description: "Equilibrio entre seguranca e crescimento. Risco moderado.",
+  },
+  {
+    value: "AGRESSIVO",
+    label: "Agressivo",
+    description: "Busca maximizar retornos. Maior tolerancia a volatilidade.",
+  },
+];
+
+export default function SettingsPage() {
+  const { user } = useAuth();
+  const { theme, toggleTheme } = useTheme();
+  const [selectedProfile, setSelectedProfile] = useState(user?.riskProfile || "MODERADO");
+
+  return (
+    <div className="p-6 lg:p-10 max-w-3xl mx-auto space-y-10">
+      <h1 className="text-xl font-semibold text-foreground" data-testid="text-settings-title">Configuracoes</h1>
+
+      <section className="space-y-4">
+        <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Perfil</h2>
+        <div className="rounded-lg border border-border p-5 space-y-3">
+          <div className="flex items-center gap-4">
+            <div className="w-12 h-12 rounded-lg bg-muted flex items-center justify-center" data-testid="avatar-user">
+              <span className="text-lg font-semibold text-muted-foreground">
+                {user?.name?.charAt(0)?.toUpperCase() || "U"}
+              </span>
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-foreground" data-testid="text-user-name">{user?.name}</p>
+              <p className="text-xs text-muted-foreground font-mono" data-testid="text-user-email">{user?.email}</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="space-y-4">
+        <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Perfil de Risco</h2>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {riskProfiles.map((profile) => (
+            <button
+              key={profile.value}
+              className={`rounded-lg border p-4 text-left transition-all ${
+                selectedProfile === profile.value
+                  ? "border-primary bg-primary/5"
+                  : "border-border hover:border-border/80 bg-card/30"
+              }`}
+              onClick={() => setSelectedProfile(profile.value)}
+              data-testid={`button-profile-${profile.value.toLowerCase()}`}
+            >
+              <p className={`text-sm font-semibold mb-1 ${
+                selectedProfile === profile.value ? "text-primary" : "text-foreground"
+              }`}>
+                {profile.label}
+              </p>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">{profile.description}</p>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section className="space-y-4">
+        <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Aparencia</h2>
+        <div className="rounded-lg border border-border p-5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              {theme === "dark" ? <Moon className="w-4 h-4 text-muted-foreground" /> : <Sun className="w-4 h-4 text-muted-foreground" />}
+              <div>
+                <p className="text-sm font-medium text-foreground">
+                  {theme === "dark" ? "Modo Escuro" : "Modo Claro"}
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  {theme === "dark" ? "Terminal financeiro classico" : "Modo claro para ambientes iluminados"}
+                </p>
+              </div>
+            </div>
+            <Switch
+              checked={theme === "dark"}
+              onCheckedChange={toggleTheme}
+              data-testid="switch-theme"
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="space-y-4">
+        <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Notificacoes</h2>
+        <div className="rounded-lg border border-border divide-y divide-border">
+          <div className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-sm font-medium text-foreground">Email</p>
+              <p className="text-[11px] text-muted-foreground">Receba alertas por email</p>
+            </div>
+            <Switch data-testid="switch-email-notifications" />
+          </div>
+          <div className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-sm font-medium text-foreground">Webhook</p>
+              <p className="text-[11px] text-muted-foreground">Integre com sistemas externos</p>
+            </div>
+            <Switch data-testid="switch-webhook-notifications" />
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
