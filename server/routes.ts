@@ -30,6 +30,16 @@ import type { BacktestConfig } from "./backtesting";
 import { analyzePortfolioIntelligence } from "./portfolio-intelligence";
 import { analyzeAsset } from "./recommendation-engine";
 import { generatePriceHistory } from "./backtesting/data-loader";
+import {
+  generateRiskReport,
+  generateVaROnly,
+  generateMonteCarloOnly,
+  generateStressTests,
+  generateCustomStressTest,
+  generateDrawdownOnly,
+  generateRiskScoreOnly,
+  ScenarioSeverity,
+} from "./risk-management";
 import { z } from "zod";
 
 const backtestConfigSchema = z.object({
@@ -375,43 +385,7 @@ export async function registerRoutes(
     res.json({ message: "Analise concluida", recommendations });
   });
 
-  app.get("/api/v1/portfolios/:id/risk-report", authMiddleware, async (req, res) => {
-    const portfolio = await storage.getPortfolio(req.params.id);
-    if (!portfolio || portfolio.userId !== (req as any).userId) {
-      return res.status(404).json({ message: "Carteira nao encontrada" });
-    }
-    const assetsList = await storage.getAssetsByPortfolio(req.params.id);
-    const totalValue = assetsList.reduce((s, a) => s + parseFloat(a.currentValue || "0"), 0);
-    const byType: Record<string, number> = {};
-    for (const a of assetsList) {
-      byType[a.assetType] = (byType[a.assetType] || 0) + parseFloat(a.currentValue || "0");
-    }
-    const concentration = Object.entries(byType).map(([type, value]) => ({
-      type,
-      value,
-      percentage: totalValue > 0 ? Math.round((value / totalValue) * 10000) / 100 : 0,
-    }));
-    const avgReturn = assetsList.length > 0
-      ? assetsList.reduce((s, a) => s + parseFloat(a.returnPct || "0"), 0) / assetsList.length
-      : 0;
-    const returns = assetsList.map((a) => parseFloat(a.returnPct || "0"));
-    const variance = returns.length > 0
-      ? returns.reduce((s, r) => s + Math.pow(r - avgReturn, 2), 0) / returns.length
-      : 0;
-    const stdDev = Math.sqrt(variance);
-    const sharpeRatio = stdDev > 0 ? (avgReturn - 2) / stdDev : 0;
-
-    res.json({
-      totalValue,
-      assetsCount: assetsList.length,
-      averageReturn: Math.round(avgReturn * 100) / 100,
-      volatility: Math.round(stdDev * 100) / 100,
-      sharpeRatio: Math.round(sharpeRatio * 100) / 100,
-      concentration,
-      maxDrawdown: Math.min(...returns, 0),
-      riskLevel: stdDev > 20 ? "ALTO" : stdDev > 10 ? "MODERADO" : "BAIXO",
-    });
-  });
+  // Old simplified risk-report replaced by Melhoria #5 comprehensive risk management module
 
   app.post("/api/v1/alerts", authMiddleware, async (req, res) => {
     try {
@@ -744,6 +718,129 @@ export async function registerRoutes(
       res.json(result.diversificationScore);
     } catch (err: any) {
       res.status(500).json({ message: err.message || "Erro" });
+    }
+  });
+
+  async function getRiskAssets(portfolioId: string, userId: string) {
+    const portfolio = await storage.getPortfolio(portfolioId);
+    if (!portfolio || portfolio.userId !== userId) return null;
+    const assetsList = await storage.getAssetsByPortfolio(portfolioId);
+    if (assetsList.length === 0) return null;
+    return assetsList.map(a => ({
+      ticker: a.ticker,
+      currentValue: parseFloat(a.currentValue || "0"),
+      assetType: a.assetType,
+    }));
+  }
+
+  async function getUserProfile(userId: string): Promise<string> {
+    const user = await storage.getUser(userId);
+    return user?.riskProfile || "MODERADO";
+  }
+
+  async function getDiversificationScoreForRisk(portfolioId: string, userId: string): Promise<number> {
+    try {
+      const result = await buildIntelligence(portfolioId, userId);
+      return result?.diversificationScore?.overallScore ?? 50;
+    } catch {
+      return 50;
+    }
+  }
+
+  app.get("/api/v1/portfolios/:id/risk-report", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const horizonDays = Math.min(730, Math.max(30, parseInt(req.query.horizon_days as string) || 180));
+      const confidence = Math.min(0.99, Math.max(0.90, parseFloat(req.query.confidence as string) || 0.95));
+      const numSimulations = Math.min(50000, Math.max(1000, parseInt(req.query.num_simulations as string) || 10000));
+      const profile = await getUserProfile((req as any).userId);
+      const divScore = await getDiversificationScoreForRisk(req.params.id, (req as any).userId);
+      const report = await generateRiskReport(assets, req.params.id, profile, horizonDays, confidence, numSimulations, divScore);
+      res.json(report);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro ao gerar relatorio de risco" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/var", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const confidence = parseFloat(req.query.confidence as string) || 0.95;
+      const result = await generateVaROnly(assets, confidence);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro no calculo de VaR" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/monte-carlo", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const horizonDays = parseInt(req.query.horizon_days as string) || 180;
+      const numSimulations = Math.min(50000, parseInt(req.query.num_simulations as string) || 10000);
+      const result = await generateMonteCarloOnly(assets, horizonDays, numSimulations);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro na simulacao Monte Carlo" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/stress-tests", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const results = await generateStressTests(assets);
+      res.json(results);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro nos stress tests" });
+    }
+  });
+
+  app.post("/api/v1/portfolios/:id/stress-tests/custom", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const scenario = {
+        scenarioId: "custom_" + Date.now(),
+        name: req.body.name || "Cenario Customizado",
+        description: req.body.description || "",
+        severity: (req.body.severity as any) || ScenarioSeverity.MODERATE,
+        factorShocks: req.body.factorShocks || {},
+        indexShocks: req.body.indexShocks || {},
+        historicalReference: null,
+        historicalDateRange: null,
+      };
+      const result = await generateCustomStressTest(assets, scenario);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro no stress test customizado" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/risk-score", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const profile = await getUserProfile((req as any).userId);
+      const divScore = await getDiversificationScoreForRisk(req.params.id, (req as any).userId);
+      const result = await generateRiskScoreOnly(assets, profile, divScore);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro no calculo do risk score" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/drawdown", authMiddleware, async (req, res) => {
+    try {
+      const assets = await getRiskAssets(req.params.id, (req as any).userId);
+      if (!assets) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      const result = await generateDrawdownOnly(assets);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro na analise de drawdown" });
     }
   });
 

@@ -26,6 +26,7 @@ import {
   ChevronDown,
   ChevronUp,
   Brain,
+  ShieldAlert,
 } from "lucide-react";
 import type { Asset, AssetRecommendation } from "@shared/schema";
 
@@ -296,6 +297,15 @@ export default function PortfolioDetailPage() {
           <Button
             size="sm"
             variant="outline"
+            onClick={() => navigate(`/portfolios/${portfolioId}/risk`)}
+            data-testid="button-risk"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 mr-1.5" />
+            Risco
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
             onClick={() => navigate(`/portfolios/${portfolioId}/intelligence`)}
             data-testid="button-intelligence"
           >
@@ -464,37 +474,37 @@ export default function PortfolioDetailPage() {
             <>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-6">
                 <div>
-                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Nivel</span>
+                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Risk Score</span>
                   <p className={`text-lg font-semibold mt-1 ${
-                    riskReport.riskLevel === "BAIXO" ? "text-emerald-400" : riskReport.riskLevel === "ALTO" ? "text-red-400" : "text-amber-400"
-                  }`}>{riskReport.riskLevel}</p>
+                    riskReport.riskScore?.overallScore <= 30 ? "text-emerald-400" : riskReport.riskScore?.overallScore <= 60 ? "text-amber-400" : "text-red-400"
+                  }`}>{riskReport.riskScore?.grade || "—"}</p>
                 </div>
                 <div>
-                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Retorno Medio</span>
-                  <p className={`text-lg font-mono font-semibold mt-1 ${riskReport.averageReturn >= 0 ? "text-emerald-400" : "text-red-400"}`}>
-                    {formatPercent(riskReport.averageReturn)}
+                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">VaR 30d</span>
+                  <p className="text-lg font-mono font-semibold mt-1 text-red-400">
+                    {riskReport.varResult ? `${Math.abs(riskReport.varResult.parametricVar30dPct).toFixed(1)}%` : "—"}
                   </p>
                 </div>
                 <div>
                   <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Volatilidade</span>
-                  <p className="text-lg font-mono font-semibold mt-1">{riskReport.volatility}%</p>
+                  <p className="text-lg font-mono font-semibold mt-1">{riskReport.riskMetrics?.annualizedVolatilityPct?.toFixed(1) || "—"}%</p>
                 </div>
                 <div>
                   <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">Sharpe Ratio</span>
-                  <p className="text-lg font-mono font-semibold mt-1">{riskReport.sharpeRatio}</p>
+                  <p className="text-lg font-mono font-semibold mt-1">{riskReport.riskMetrics?.sharpeRatio?.toFixed(2) || "—"}</p>
                 </div>
               </div>
-
-              {riskReport.concentration && riskReport.concentration.length > 0 && (
-                <div>
-                  <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-4">Concentracao por Tipo</h3>
-                  <div className="space-y-3">
-                    {riskReport.concentration.map((c: { type: string; percentage: number; count: number }) => (
-                      <ScoreBar key={c.type} label={`${assetTypeLabel(c.type)} (${c.count})`} value={c.percentage} />
-                    ))}
-                  </div>
-                </div>
-              )}
+              <div className="mt-3">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigate(`/portfolios/${portfolioId}/risk`)}
+                  data-testid="button-full-risk-report"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5 mr-1.5" />
+                  Ver Relatorio Completo
+                </Button>
+              </div>
             </>
           )}
         </div>

@@ -1,0 +1,1643 @@
+# Prompt Replit Agent — Melhoria #6: Market Data Service com Fallback Chain
+
+> Este prompt REFATORA o serviço de dados de mercado existente.
+> Depende das Melhorias #1 a #5 já implementadas.
+> Cole no agente do Replit como instrução de implementação.
+
+---
+
+## Objetivo
+
+O sistema atual depende exclusivamente de `yfinance` para dados de mercado. Isso é um **ponto único de falha crítico**: yfinance quebra com frequência, tem rate limiting agressivo, retorna dados atrasados, e às vezes simplesmente para de funcionar sem aviso. Para um sistema de monitoramento de investimentos, dados faltando é inaceitável.
+
+Este módulo implementa um **Market Data Service resiliente** com múltiplas fontes de dados organizadas em fallback chain, cache inteligente em camadas, detecção de dados stale, circuit breaker por provedor, e health monitoring de cada fonte. O resultado: o sistema SEMPRE tem dados, mesmo que degradados, e o usuário sempre sabe a idade e confiabilidade do dado exibido.
+
+---
+
+## Arquitetura
+
+```
+                     ┌──────────────────────────────┐
+                     │     Market Data Service       │
+                     │       (Orquestrador)          │
+                     └──────────┬───────────────────┘
+                                │
+                     ┌──────────▼───────────────────┐
+                     │      Cache Layer (L1+L2)      │
+                     │  L1: In-Memory (30s TTL)      │
+                     │  L2: Redis (5min TTL)         │
+                     └──────────┬───────────────────┘
+                                │ Cache Miss
+                     ┌──────────▼───────────────────┐
+                     │     Provider Router           │
+                     │  (seleciona melhor fonte)     │
+                     └──────────┬───────────────────┘
+                                │
+              ┌─────────────────┼──────────────────┐
+              │                 │                    │
+    ┌─────────▼──────┐ ┌───────▼────────┐ ┌────────▼───────┐
+    │  Primary Pool   │ │ Secondary Pool  │ │ Tertiary Pool  │
+    │                 │ │                 │ │                │
+    │ • Brapi (BR)    │ │ • yfinance      │ │ • Cache Stale  │
+    │ • Alpha Vantage │ │ • CoinGecko     │ │ • Last Known   │
+    │ • Twelve Data   │ │ • Yahoo Direct  │ │   Value + Flag │
+    └─────────────────┘ └─────────────────┘ └────────────────┘
+              │                 │                    │
+              └─────────────────┼──────────────────┘
+                                │
+                     ┌──────────▼───────────────────┐
+                     │    Data Quality Gate          │
+                     │  • Validação de valores       │
+                     │  • Detecção de anomalias      │
+                     │  • Freshness check            │
+                     └──────────────────────────────┘
+```
+
+---
+
+## Estrutura de Arquivos
+
+```
+app/
+├── services/
+│   ├── market_data/
+│   │   ├── __init__.py
+│   │   ├── service.py                   # Orquestrador principal
+│   │   ├── cache_manager.py             # Cache L1 (memory) + L2 (Redis)
+│   │   ├── provider_router.py           # Roteamento inteligente entre fontes
+│   │   ├── circuit_breaker.py           # Circuit breaker por provedor
+│   │   ├── quality_gate.py              # Validação e detecção de anomalias
+│   │   ├── health_monitor.py            # Monitoramento de saúde das fontes
+│   │   ├── providers/
+│   │   │   ├── __init__.py
+│   │   │   ├── base_provider.py         # Interface base
+│   │   │   ├── brapi_provider.py        # Brapi (ações BR, FIIs)
+│   │   │   ├── yfinance_provider.py     # Yahoo Finance (fallback global)
+│   │   │   ├── alpha_vantage_provider.py # Alpha Vantage (ações US)
+│   │   │   ├── twelve_data_provider.py  # Twelve Data (backup)
+│   │   │   ├── coingecko_provider.py    # CoinGecko (cripto)
+│   │   │   ├── coinmarketcap_provider.py # CoinMarketCap (cripto backup)
+│   │   │   ├── bcb_provider.py          # Banco Central do Brasil (Selic, IPCA, câmbio)
+│   │   │   └── fred_provider.py         # Federal Reserve Economic Data (dados US macro)
+│   │   ├── models.py                    # Dataclasses do módulo
+│   │   └── constants.py                 # Mapeamentos de tickers, limites, etc.
+├── models/
+│   ├── market_data_log.py               # Log de consultas e falhas
+```
+
+---
+
+## 1. Modelos de Dados (models.py)
+
+```python
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Optional
+
+
+class DataFreshness(str, Enum):
+    REALTIME = "realtime"       # < 1 minuto
+    RECENT = "recent"           # < 15 minutos
+    DELAYED = "delayed"         # < 1 hora
+    STALE = "stale"             # < 24 horas
+    VERY_STALE = "very_stale"   # > 24 horas
+    UNKNOWN = "unknown"
+
+
+class DataSource(str, Enum):
+    BRAPI = "brapi"
+    YFINANCE = "yfinance"
+    ALPHA_VANTAGE = "alpha_vantage"
+    TWELVE_DATA = "twelve_data"
+    COINGECKO = "coingecko"
+    COINMARKETCAP = "coinmarketcap"
+    BCB = "bcb"
+    FRED = "fred"
+    CACHE_L1 = "cache_l1"
+    CACHE_L2 = "cache_l2"
+    CACHE_STALE = "cache_stale"
+
+
+class ProviderHealth(str, Enum):
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    UNHEALTHY = "unhealthy"
+    CIRCUIT_OPEN = "circuit_open"
+
+
+class AssetMarket(str, Enum):
+    B3 = "b3"                # Ações BR + FIIs
+    NYSE_NASDAQ = "us"       # Ações americanas
+    CRYPTO = "crypto"        # Criptomoedas
+    MACRO_BR = "macro_br"    # Dados macroeconômicos BR
+    MACRO_US = "macro_us"    # Dados macroeconômicos US
+
+
+@dataclass
+class PriceQuote:
+    """Cotação de um ativo em um momento."""
+    ticker: str
+    price: float
+    open: Optional[float] = None
+    high: Optional[float] = None
+    low: Optional[float] = None
+    close: Optional[float] = None
+    previous_close: Optional[float] = None
+    change: Optional[float] = None
+    change_pct: Optional[float] = None
+    volume: Optional[int] = None
+    market_cap: Optional[float] = None
+    currency: str = "BRL"
+
+    # Metadados de qualidade
+    source: DataSource = DataSource.YFINANCE
+    fetched_at: str = ""
+    market_time: Optional[str] = None    # Timestamp do mercado
+    freshness: DataFreshness = DataFreshness.UNKNOWN
+    is_market_open: bool = False
+    confidence: float = 1.0              # 0-1, reduz com dados stale
+
+
+@dataclass
+class HistoricalBar:
+    """Uma barra OHLCV histórica."""
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    adjusted_close: float
+    volume: int
+
+
+@dataclass
+class HistoricalData:
+    """Série histórica de um ativo."""
+    ticker: str
+    bars: list[HistoricalBar]
+    interval: str               # "1d", "1wk", "1mo"
+    source: DataSource
+    fetched_at: str
+    period_start: str
+    period_end: str
+    total_bars: int
+
+
+@dataclass
+class MacroIndicator:
+    """Indicador macroeconômico."""
+    indicator_id: str           # "selic", "ipca", "cambio_usd_brl"
+    name: str
+    value: float
+    previous_value: Optional[float]
+    unit: str                   # "%", "R$", "pontos"
+    reference_date: str
+    source: DataSource
+    fetched_at: str
+
+
+@dataclass
+class ProviderStatus:
+    """Status de um provedor de dados."""
+    provider: DataSource
+    health: ProviderHealth
+    latency_ms: float
+    success_rate_1h: float      # % de sucesso na última hora
+    last_success: Optional[str]
+    last_failure: Optional[str]
+    last_error: Optional[str]
+    circuit_state: str          # "closed", "open", "half_open"
+    requests_1h: int
+    rate_limit_remaining: Optional[int]
+
+
+@dataclass
+class FetchResult:
+    """Resultado de uma tentativa de busca de dados."""
+    success: bool
+    data: Optional[any] = None
+    source: DataSource = DataSource.YFINANCE
+    latency_ms: float = 0
+    error: Optional[str] = None
+    from_cache: bool = False
+    freshness: DataFreshness = DataFreshness.UNKNOWN
+```
+
+---
+
+## 2. Base Provider (providers/base_provider.py)
+
+```python
+from abc import ABC, abstractmethod
+from typing import Optional
+
+
+class BaseProvider(ABC):
+    """Interface que todo provedor de dados deve implementar."""
+
+    # Identificação
+    name: DataSource
+    display_name: str
+
+    # Capacidades
+    supports_realtime: bool = False
+    supports_historical: bool = False
+    supports_fundamental: bool = False
+    supports_macro: bool = False
+
+    # Mercados cobertos
+    supported_markets: list[AssetMarket] = []
+
+    # Rate limits
+    max_requests_per_minute: int = 60
+    max_requests_per_day: int = 5000
+
+    @abstractmethod
+    async def get_quote(self, ticker: str) -> Optional[PriceQuote]:
+        """Retorna cotação atual de um ativo."""
+        pass
+
+    @abstractmethod
+    async def get_historical(
+        self,
+        ticker: str,
+        start_date: str,
+        end_date: str,
+        interval: str = "1d",
+    ) -> Optional[HistoricalData]:
+        """Retorna série histórica."""
+        pass
+
+    @abstractmethod
+    async def get_batch_quotes(self, tickers: list[str]) -> dict[str, PriceQuote]:
+        """Retorna cotações em batch (mais eficiente)."""
+        pass
+
+    @abstractmethod
+    async def health_check(self) -> bool:
+        """Verifica se o provedor está respondendo."""
+        pass
+
+    def supports_ticker(self, ticker: str) -> bool:
+        """Verifica se este provedor cobre o ticker dado."""
+        market = self._infer_market(ticker)
+        return market in self.supported_markets
+
+    def _infer_market(self, ticker: str) -> AssetMarket:
+        if ticker.endswith(".SA"):
+            return AssetMarket.B3
+        elif ticker in ("BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "MATIC", "LINK", "XRP", "DOGE"):
+            return AssetMarket.CRYPTO
+        elif ticker.startswith("selic") or ticker.startswith("ipca"):
+            return AssetMarket.MACRO_BR
+        return AssetMarket.NYSE_NASDAQ
+```
+
+---
+
+## 3. Provedores Concretos
+
+### Brapi Provider — Fonte primária para B3 (providers/brapi_provider.py)
+
+```python
+import aiohttp
+
+
+class BrapiProvider(BaseProvider):
+    """
+    Brapi (brapi.dev) — API brasileira gratuita para B3.
+    Cobre: ações BR, FIIs, ETFs brasileiros, índices.
+    Vantagens: baixa latência, dados em BRL nativamente, sem conversão.
+    Limite free: 15.000 requests/mês.
+    """
+
+    name = DataSource.BRAPI
+    display_name = "Brapi"
+    supports_realtime = True
+    supports_historical = True
+    supports_fundamental = True
+    supported_markets = [AssetMarket.B3]
+    max_requests_per_minute = 30
+    max_requests_per_day = 500
+
+    BASE_URL = "https://brapi.dev/api"
+
+    def __init__(self, api_token: Optional[str] = None):
+        self.api_token = api_token
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if not self._session or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=10),
+            )
+        return self._session
+
+    async def get_quote(self, ticker: str) -> Optional[PriceQuote]:
+        try:
+            session = await self._get_session()
+            # Remove .SA para a API Brapi
+            clean_ticker = ticker.replace(".SA", "")
+            params = {}
+            if self.api_token:
+                params["token"] = self.api_token
+
+            async with session.get(
+                f"{self.BASE_URL}/quote/{clean_ticker}",
+                params=params,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+
+                results = data.get("results", [])
+                if not results:
+                    return None
+
+                r = results[0]
+                return PriceQuote(
+                    ticker=ticker,
+                    price=r.get("regularMarketPrice", 0),
+                    open=r.get("regularMarketOpen"),
+                    high=r.get("regularMarketDayHigh"),
+                    low=r.get("regularMarketDayLow"),
+                    close=r.get("regularMarketPrice"),
+                    previous_close=r.get("regularMarketPreviousClose"),
+                    change=r.get("regularMarketChange"),
+                    change_pct=r.get("regularMarketChangePercent"),
+                    volume=r.get("regularMarketVolume"),
+                    market_cap=r.get("marketCap"),
+                    currency="BRL",
+                    source=DataSource.BRAPI,
+                    fetched_at=datetime.now().isoformat(),
+                    market_time=r.get("regularMarketTime"),
+                    freshness=DataFreshness.REALTIME,
+                    is_market_open=r.get("marketState") == "REGULAR",
+                    confidence=1.0,
+                )
+        except Exception as e:
+            logger.error(f"Brapi falhou para {ticker}: {e}")
+            return None
+
+    async def get_batch_quotes(self, tickers: list[str]) -> dict[str, PriceQuote]:
+        """Brapi suporta batch: /quote/PETR4,VALE3,ITUB4"""
+        try:
+            session = await self._get_session()
+            clean = [t.replace(".SA", "") for t in tickers]
+            ticker_str = ",".join(clean)
+            params = {}
+            if self.api_token:
+                params["token"] = self.api_token
+
+            async with session.get(
+                f"{self.BASE_URL}/quote/{ticker_str}",
+                params=params,
+            ) as resp:
+                if resp.status != 200:
+                    return {}
+                data = await resp.json()
+
+                results = {}
+                for r in data.get("results", []):
+                    symbol = r.get("symbol", "")
+                    full_ticker = f"{symbol}.SA"
+                    results[full_ticker] = PriceQuote(
+                        ticker=full_ticker,
+                        price=r.get("regularMarketPrice", 0),
+                        open=r.get("regularMarketOpen"),
+                        high=r.get("regularMarketDayHigh"),
+                        low=r.get("regularMarketDayLow"),
+                        close=r.get("regularMarketPrice"),
+                        previous_close=r.get("regularMarketPreviousClose"),
+                        change=r.get("regularMarketChange"),
+                        change_pct=r.get("regularMarketChangePercent"),
+                        volume=r.get("regularMarketVolume"),
+                        market_cap=r.get("marketCap"),
+                        currency="BRL",
+                        source=DataSource.BRAPI,
+                        fetched_at=datetime.now().isoformat(),
+                        freshness=DataFreshness.REALTIME,
+                        confidence=1.0,
+                    )
+                return results
+        except Exception:
+            return {}
+
+    async def get_historical(self, ticker, start_date, end_date, interval="1d"):
+        try:
+            session = await self._get_session()
+            clean_ticker = ticker.replace(".SA", "")
+            params = {
+                "range": self._date_range_to_brapi_range(start_date, end_date),
+                "interval": interval,
+            }
+            if self.api_token:
+                params["token"] = self.api_token
+
+            async with session.get(
+                f"{self.BASE_URL}/quote/{clean_ticker}",
+                params=params,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                # Parse historical prices from response
+                results = data.get("results", [])
+                if not results:
+                    return None
+                prices = results[0].get("historicalDataPrice", [])
+                bars = [
+                    HistoricalBar(
+                        date=p.get("date", ""),
+                        open=p.get("open", 0),
+                        high=p.get("high", 0),
+                        low=p.get("low", 0),
+                        close=p.get("close", 0),
+                        adjusted_close=p.get("adjustedClose", p.get("close", 0)),
+                        volume=p.get("volume", 0),
+                    )
+                    for p in prices
+                ]
+                return HistoricalData(
+                    ticker=ticker, bars=bars, interval=interval,
+                    source=DataSource.BRAPI, fetched_at=datetime.now().isoformat(),
+                    period_start=start_date, period_end=end_date, total_bars=len(bars),
+                )
+        except Exception:
+            return None
+
+    async def health_check(self) -> bool:
+        try:
+            session = await self._get_session()
+            async with session.get(f"{self.BASE_URL}/quote/PETR4", timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def _date_range_to_brapi_range(self, start, end):
+        from datetime import date
+        if isinstance(start, str):
+            start = date.fromisoformat(start)
+            end = date.fromisoformat(end)
+        days = (end - start).days
+        if days <= 5: return "5d"
+        if days <= 30: return "1mo"
+        if days <= 90: return "3mo"
+        if days <= 180: return "6mo"
+        if days <= 365: return "1y"
+        if days <= 730: return "2y"
+        if days <= 1825: return "5y"
+        return "10y"
+```
+
+### YFinance Provider (providers/yfinance_provider.py)
+
+```python
+class YFinanceProvider(BaseProvider):
+    """
+    Yahoo Finance via yfinance — Cobertura global, sem API key.
+    Usado como fallback para B3 e como primário para ações US.
+    Problemas conhecidos: rate limiting, dados atrasados, instabilidade.
+    """
+
+    name = DataSource.YFINANCE
+    display_name = "Yahoo Finance"
+    supports_realtime = True
+    supports_historical = True
+    supports_fundamental = True
+    supported_markets = [AssetMarket.B3, AssetMarket.NYSE_NASDAQ, AssetMarket.CRYPTO]
+    max_requests_per_minute = 20  # Conservador para evitar bloqueio
+    max_requests_per_day = 2000
+
+    async def get_quote(self, ticker: str) -> Optional[PriceQuote]:
+        """Roda yfinance em thread separada (é síncrono)."""
+        try:
+            import yfinance as yf
+            loop = asyncio.get_event_loop()
+            data = await loop.run_in_executor(
+                None,
+                self._sync_get_quote,
+                ticker,
+            )
+            return data
+        except Exception as e:
+            logger.error(f"yfinance falhou para {ticker}: {e}")
+            return None
+
+    def _sync_get_quote(self, ticker: str) -> Optional[PriceQuote]:
+        import yfinance as yf
+        tk = yf.Ticker(ticker)
+        info = tk.info
+
+        if not info or "regularMarketPrice" not in info:
+            # Tenta fast_info como fallback
+            try:
+                fast = tk.fast_info
+                return PriceQuote(
+                    ticker=ticker,
+                    price=float(fast.get("lastPrice", 0)),
+                    previous_close=float(fast.get("previousClose", 0)),
+                    currency=self._infer_currency(ticker),
+                    source=DataSource.YFINANCE,
+                    fetched_at=datetime.now().isoformat(),
+                    freshness=DataFreshness.DELAYED,
+                    confidence=0.8,  # Menor confiança com fast_info
+                )
+            except Exception:
+                return None
+
+        return PriceQuote(
+            ticker=ticker,
+            price=info.get("regularMarketPrice", 0) or info.get("currentPrice", 0),
+            open=info.get("regularMarketOpen"),
+            high=info.get("regularMarketDayHigh"),
+            low=info.get("regularMarketDayLow"),
+            close=info.get("regularMarketPrice"),
+            previous_close=info.get("regularMarketPreviousClose"),
+            change=info.get("regularMarketChange"),
+            change_pct=info.get("regularMarketChangePercent"),
+            volume=info.get("regularMarketVolume"),
+            market_cap=info.get("marketCap"),
+            currency=info.get("currency", self._infer_currency(ticker)),
+            source=DataSource.YFINANCE,
+            fetched_at=datetime.now().isoformat(),
+            freshness=DataFreshness.RECENT,
+            confidence=0.95,
+        )
+
+    async def get_historical(self, ticker, start_date, end_date, interval="1d"):
+        try:
+            import yfinance as yf
+            loop = asyncio.get_event_loop()
+            data = await loop.run_in_executor(
+                None,
+                lambda: yf.download(ticker, start=start_date, end=end_date, interval=interval, progress=False),
+            )
+            if data is None or data.empty:
+                return None
+            bars = []
+            for idx, row in data.iterrows():
+                bars.append(HistoricalBar(
+                    date=idx.strftime("%Y-%m-%d"),
+                    open=float(row.get("Open", 0)),
+                    high=float(row.get("High", 0)),
+                    low=float(row.get("Low", 0)),
+                    close=float(row.get("Close", 0)),
+                    adjusted_close=float(row.get("Adj Close", row.get("Close", 0))),
+                    volume=int(row.get("Volume", 0)),
+                ))
+            return HistoricalData(
+                ticker=ticker, bars=bars, interval=interval,
+                source=DataSource.YFINANCE, fetched_at=datetime.now().isoformat(),
+                period_start=start_date, period_end=end_date, total_bars=len(bars),
+            )
+        except Exception as e:
+            logger.error(f"yfinance historical falhou para {ticker}: {e}")
+            return None
+
+    async def get_batch_quotes(self, tickers):
+        results = {}
+        for ticker in tickers:
+            quote = await self.get_quote(ticker)
+            if quote:
+                results[ticker] = quote
+        return results
+
+    async def health_check(self):
+        try:
+            quote = await self.get_quote("AAPL")
+            return quote is not None and quote.price > 0
+        except Exception:
+            return False
+
+    def _infer_currency(self, ticker):
+        if ticker.endswith(".SA"): return "BRL"
+        if ticker in ("BTC", "ETH", "SOL"): return "USD"
+        return "USD"
+```
+
+### CoinGecko Provider (providers/coingecko_provider.py)
+
+```python
+class CoinGeckoProvider(BaseProvider):
+    """
+    CoinGecko — Fonte primária para criptomoedas.
+    Free tier: 30 requests/minuto, sem API key.
+    Pro: 500 req/min com key.
+    """
+
+    name = DataSource.COINGECKO
+    display_name = "CoinGecko"
+    supports_realtime = True
+    supports_historical = True
+    supported_markets = [AssetMarket.CRYPTO]
+    max_requests_per_minute = 25
+    max_requests_per_day = 10000
+
+    BASE_URL = "https://api.coingecko.com/api/v3"
+
+    # Mapeamento ticker → CoinGecko ID
+    TICKER_MAP = {
+        "BTC": "bitcoin",
+        "ETH": "ethereum",
+        "SOL": "solana",
+        "ADA": "cardano",
+        "DOT": "polkadot",
+        "AVAX": "avalanche-2",
+        "MATIC": "matic-network",
+        "LINK": "chainlink",
+        "XRP": "ripple",
+        "DOGE": "dogecoin",
+        "BNB": "binancecoin",
+        "UNI": "uniswap",
+        "AAVE": "aave",
+        "ATOM": "cosmos",
+        "NEAR": "near",
+        "ARB": "arbitrum",
+        "OP": "optimism",
+    }
+
+    async def get_quote(self, ticker: str) -> Optional[PriceQuote]:
+        try:
+            coin_id = self.TICKER_MAP.get(ticker.upper())
+            if not coin_id:
+                return None
+
+            session = await self._get_session()
+            async with session.get(
+                f"{self.BASE_URL}/simple/price",
+                params={
+                    "ids": coin_id,
+                    "vs_currencies": "usd,brl",
+                    "include_24hr_change": "true",
+                    "include_24hr_vol": "true",
+                    "include_market_cap": "true",
+                },
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                coin_data = data.get(coin_id, {})
+
+                return PriceQuote(
+                    ticker=ticker,
+                    price=coin_data.get("brl", 0),
+                    change_pct=coin_data.get("brl_24h_change"),
+                    volume=coin_data.get("brl_24h_vol"),
+                    market_cap=coin_data.get("brl_market_cap"),
+                    currency="BRL",
+                    source=DataSource.COINGECKO,
+                    fetched_at=datetime.now().isoformat(),
+                    freshness=DataFreshness.REALTIME,
+                    is_market_open=True,  # Cripto 24/7
+                    confidence=1.0,
+                )
+        except Exception as e:
+            logger.error(f"CoinGecko falhou para {ticker}: {e}")
+            return None
+
+    async def get_batch_quotes(self, tickers: list[str]) -> dict[str, PriceQuote]:
+        """CoinGecko suporta batch nativo."""
+        try:
+            coin_ids = []
+            ticker_to_id = {}
+            for t in tickers:
+                cid = self.TICKER_MAP.get(t.upper())
+                if cid:
+                    coin_ids.append(cid)
+                    ticker_to_id[cid] = t
+
+            if not coin_ids:
+                return {}
+
+            session = await self._get_session()
+            async with session.get(
+                f"{self.BASE_URL}/simple/price",
+                params={
+                    "ids": ",".join(coin_ids),
+                    "vs_currencies": "brl",
+                    "include_24hr_change": "true",
+                    "include_market_cap": "true",
+                },
+            ) as resp:
+                data = await resp.json()
+                results = {}
+                for cid, values in data.items():
+                    ticker = ticker_to_id.get(cid)
+                    if ticker:
+                        results[ticker] = PriceQuote(
+                            ticker=ticker,
+                            price=values.get("brl", 0),
+                            change_pct=values.get("brl_24h_change"),
+                            market_cap=values.get("brl_market_cap"),
+                            currency="BRL",
+                            source=DataSource.COINGECKO,
+                            fetched_at=datetime.now().isoformat(),
+                            freshness=DataFreshness.REALTIME,
+                            is_market_open=True,
+                            confidence=1.0,
+                        )
+                return results
+        except Exception:
+            return {}
+
+    async def get_historical(self, ticker, start_date, end_date, interval="1d"):
+        # Implementar via /coins/{id}/market_chart/range
+        pass
+
+    async def health_check(self):
+        try:
+            session = await self._get_session()
+            async with session.get(f"{self.BASE_URL}/ping") as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+```
+
+### BCB Provider — Banco Central do Brasil (providers/bcb_provider.py)
+
+```python
+class BCBProvider(BaseProvider):
+    """
+    API do Banco Central do Brasil (SGS — Sistema Gerenciador de Séries).
+    Dados oficiais: Selic, IPCA, câmbio, CDI.
+    Gratuita, sem API key, sem rate limit agressivo.
+    """
+
+    name = DataSource.BCB
+    display_name = "Banco Central do Brasil"
+    supports_realtime = False
+    supports_historical = True
+    supports_macro = True
+    supported_markets = [AssetMarket.MACRO_BR]
+
+    BASE_URL = "https://api.bcb.gov.br/dados/serie/bcdata.sgs"
+
+    # Códigos das séries no SGS
+    SERIES = {
+        "selic_meta": 432,          # Selic Meta
+        "selic_diaria": 11,         # Selic diária
+        "cdi": 12,                  # CDI diário
+        "ipca_mensal": 433,         # IPCA mensal
+        "ipca_12m": 13522,          # IPCA acumulado 12 meses
+        "cambio_usd_compra": 10813, # Câmbio USD compra (PTAX)
+        "cambio_usd_venda": 1,      # Câmbio USD venda (PTAX)
+        "igpm_mensal": 189,         # IGP-M mensal
+        "pib_mensal": 4380,         # Proxy PIB (IBC-Br)
+        "embi": 40940,              # EMBI+ (risco-país)
+    }
+
+    async def get_macro_indicator(self, indicator_id: str) -> Optional[MacroIndicator]:
+        series_code = self.SERIES.get(indicator_id)
+        if not series_code:
+            return None
+
+        try:
+            session = await self._get_session()
+            async with session.get(
+                f"{self.BASE_URL}.{series_code}/dados/ultimos/2",
+                params={"formato": "json"},
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+
+                if not data or len(data) < 1:
+                    return None
+
+                latest = data[-1]
+                previous = data[-2] if len(data) > 1 else None
+
+                return MacroIndicator(
+                    indicator_id=indicator_id,
+                    name=self._indicator_name(indicator_id),
+                    value=float(latest.get("valor", 0)),
+                    previous_value=float(previous["valor"]) if previous else None,
+                    unit=self._indicator_unit(indicator_id),
+                    reference_date=latest.get("data", ""),
+                    source=DataSource.BCB,
+                    fetched_at=datetime.now().isoformat(),
+                )
+        except Exception as e:
+            logger.error(f"BCB falhou para {indicator_id}: {e}")
+            return None
+
+    async def get_macro_history(
+        self, indicator_id: str, start_date: str, end_date: str,
+    ) -> list[MacroIndicator]:
+        series_code = self.SERIES.get(indicator_id)
+        if not series_code:
+            return []
+
+        try:
+            session = await self._get_session()
+            # Formato de data BCB: dd/MM/yyyy
+            start_fmt = self._to_bcb_date(start_date)
+            end_fmt = self._to_bcb_date(end_date)
+
+            async with session.get(
+                f"{self.BASE_URL}.{series_code}/dados",
+                params={
+                    "formato": "json",
+                    "dataInicial": start_fmt,
+                    "dataFinal": end_fmt,
+                },
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+
+                return [
+                    MacroIndicator(
+                        indicator_id=indicator_id,
+                        name=self._indicator_name(indicator_id),
+                        value=float(d.get("valor", 0)),
+                        previous_value=None,
+                        unit=self._indicator_unit(indicator_id),
+                        reference_date=d.get("data", ""),
+                        source=DataSource.BCB,
+                        fetched_at=datetime.now().isoformat(),
+                    )
+                    for d in data
+                ]
+        except Exception:
+            return []
+
+    def _indicator_name(self, indicator_id):
+        names = {
+            "selic_meta": "Taxa Selic Meta",
+            "selic_diaria": "Taxa Selic Diária",
+            "cdi": "CDI Diário",
+            "ipca_mensal": "IPCA Mensal",
+            "ipca_12m": "IPCA Acumulado 12M",
+            "cambio_usd_compra": "Câmbio USD/BRL (Compra)",
+            "cambio_usd_venda": "Câmbio USD/BRL (Venda)",
+            "igpm_mensal": "IGP-M Mensal",
+            "pib_mensal": "IBC-Br (Proxy PIB)",
+            "embi": "EMBI+ (Risco-País)",
+        }
+        return names.get(indicator_id, indicator_id)
+
+    def _indicator_unit(self, indicator_id):
+        units = {
+            "selic_meta": "% a.a.",
+            "selic_diaria": "% a.d.",
+            "cdi": "% a.d.",
+            "ipca_mensal": "%",
+            "ipca_12m": "%",
+            "cambio_usd_compra": "R$",
+            "cambio_usd_venda": "R$",
+            "igpm_mensal": "%",
+            "pib_mensal": "pontos",
+            "embi": "pontos",
+        }
+        return units.get(indicator_id, "")
+
+    def _to_bcb_date(self, iso_date: str) -> str:
+        from datetime import date
+        d = date.fromisoformat(iso_date)
+        return d.strftime("%d/%m/%Y")
+
+    async def get_quote(self, ticker): return None
+    async def get_historical(self, *args, **kwargs): return None
+    async def get_batch_quotes(self, tickers): return {}
+    async def health_check(self):
+        try:
+            result = await self.get_macro_indicator("selic_meta")
+            return result is not None
+        except Exception:
+            return False
+```
+
+---
+
+## 4. Circuit Breaker por Provedor (circuit_breaker.py)
+
+```python
+import time
+
+
+class ProviderCircuitBreaker:
+    """
+    Implementa o padrão Circuit Breaker para cada provedor.
+
+    Estados:
+    - CLOSED: Funcionando normal, requisições passam
+    - OPEN: Provedor com problemas, requisições são bloqueadas
+    - HALF_OPEN: Testando se o provedor se recuperou
+
+    Transições:
+    CLOSED → OPEN: Após N falhas consecutivas
+    OPEN → HALF_OPEN: Após cooldown_seconds
+    HALF_OPEN → CLOSED: Se a próxima requisição tiver sucesso
+    HALF_OPEN → OPEN: Se a próxima requisição falhar
+    """
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout_seconds: int = 60,
+        half_open_max_calls: int = 2,
+    ):
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout = recovery_timeout_seconds
+        self.half_open_max_calls = half_open_max_calls
+
+        self._states: dict[str, str] = {}         # provider → state
+        self._failure_counts: dict[str, int] = {}  # provider → consecutive failures
+        self._last_failure: dict[str, float] = {}  # provider → timestamp
+        self._half_open_calls: dict[str, int] = {} # provider → calls since half_open
+
+    def can_execute(self, provider_name: str) -> bool:
+        """Verifica se o provedor pode receber requisições."""
+        state = self._states.get(provider_name, "closed")
+
+        if state == "closed":
+            return True
+
+        if state == "open":
+            # Verifica se passou o cooldown
+            last = self._last_failure.get(provider_name, 0)
+            if time.time() - last >= self.recovery_timeout:
+                self._states[provider_name] = "half_open"
+                self._half_open_calls[provider_name] = 0
+                return True
+            return False
+
+        if state == "half_open":
+            # Permite até N chamadas de teste
+            calls = self._half_open_calls.get(provider_name, 0)
+            return calls < self.half_open_max_calls
+
+        return False
+
+    def record_success(self, provider_name: str):
+        """Registra sucesso."""
+        state = self._states.get(provider_name, "closed")
+        self._failure_counts[provider_name] = 0
+
+        if state == "half_open":
+            self._states[provider_name] = "closed"
+            logger.info(f"Circuit breaker FECHADO para {provider_name}")
+
+    def record_failure(self, provider_name: str):
+        """Registra falha."""
+        count = self._failure_counts.get(provider_name, 0) + 1
+        self._failure_counts[provider_name] = count
+        self._last_failure[provider_name] = time.time()
+
+        state = self._states.get(provider_name, "closed")
+
+        if state == "half_open":
+            self._states[provider_name] = "open"
+            logger.warning(f"Circuit breaker ABERTO novamente para {provider_name}")
+        elif count >= self.failure_threshold:
+            self._states[provider_name] = "open"
+            logger.warning(
+                f"Circuit breaker ABERTO para {provider_name} "
+                f"({count} falhas consecutivas)"
+            )
+
+    def get_state(self, provider_name: str) -> str:
+        return self._states.get(provider_name, "closed")
+
+    def get_all_states(self) -> dict[str, str]:
+        return dict(self._states)
+```
+
+---
+
+## 5. Cache Manager (cache_manager.py)
+
+```python
+import json
+import time
+from typing import Optional
+
+
+class CacheManager:
+    """
+    Cache em duas camadas:
+    L1: In-memory dict (latência <1ms, TTL 30s)
+    L2: Redis (latência ~2ms, TTL 5min)
+    L3: Redis "stale" (latência ~2ms, TTL 24h — último dado válido)
+
+    Quando todas as fontes falham, o cache stale garante que o sistema
+    nunca fica sem dados. O dado é marcado como STALE na resposta.
+    """
+
+    def __init__(self, redis_client, l1_ttl=30, l2_ttl=300, stale_ttl=86400):
+        self.redis = redis_client
+        self.l1_ttl = l1_ttl          # 30 segundos
+        self.l2_ttl = l2_ttl          # 5 minutos
+        self.stale_ttl = stale_ttl    # 24 horas
+        self._l1: dict[str, tuple[any, float]] = {}  # key → (value, expire_at)
+
+    # ── L1 (Memory) ──
+
+    def l1_get(self, key: str) -> Optional[any]:
+        entry = self._l1.get(key)
+        if entry:
+            value, expire_at = entry
+            if time.time() < expire_at:
+                return value
+            else:
+                del self._l1[key]
+        return None
+
+    def l1_set(self, key: str, value: any):
+        self._l1[key] = (value, time.time() + self.l1_ttl)
+        # Limpa cache se muito grande (memory safety)
+        if len(self._l1) > 10000:
+            self._cleanup_l1()
+
+    def _cleanup_l1(self):
+        now = time.time()
+        expired = [k for k, (_, exp) in self._l1.items() if now >= exp]
+        for k in expired:
+            del self._l1[k]
+
+    # ── L2 (Redis) ──
+
+    async def l2_get(self, key: str) -> Optional[any]:
+        raw = await self.redis.get(f"mktdata:l2:{key}")
+        if raw:
+            return json.loads(raw)
+        return None
+
+    async def l2_set(self, key: str, value: any):
+        await self.redis.setex(
+            f"mktdata:l2:{key}",
+            self.l2_ttl,
+            json.dumps(value, default=str),
+        )
+
+    # ── Stale Cache (Redis, TTL longo) ──
+
+    async def stale_get(self, key: str) -> Optional[any]:
+        raw = await self.redis.get(f"mktdata:stale:{key}")
+        if raw:
+            return json.loads(raw)
+        return None
+
+    async def stale_set(self, key: str, value: any):
+        await self.redis.setex(
+            f"mktdata:stale:{key}",
+            self.stale_ttl,
+            json.dumps(value, default=str),
+        )
+
+    # ── Interface Unificada ──
+
+    async def get(self, key: str) -> tuple[Optional[any], DataFreshness, DataSource]:
+        """
+        Tenta L1 → L2 → Stale.
+        Retorna (valor, freshness, source).
+        """
+        # L1
+        val = self.l1_get(key)
+        if val is not None:
+            return val, DataFreshness.REALTIME, DataSource.CACHE_L1
+
+        # L2
+        val = await self.l2_get(key)
+        if val is not None:
+            self.l1_set(key, val)  # Promove para L1
+            return val, DataFreshness.RECENT, DataSource.CACHE_L2
+
+        # Stale
+        val = await self.stale_get(key)
+        if val is not None:
+            return val, DataFreshness.STALE, DataSource.CACHE_STALE
+
+        return None, DataFreshness.UNKNOWN, DataSource.CACHE_L1
+
+    async def set(self, key: str, value: any):
+        """Escreve em todas as camadas."""
+        self.l1_set(key, value)
+        await self.l2_set(key, value)
+        await self.stale_set(key, value)
+```
+
+---
+
+## 6. Provider Router (provider_router.py)
+
+```python
+class ProviderRouter:
+    """
+    Roteia requisições para o melhor provedor disponível.
+
+    Estratégia:
+    1. Determina o mercado do ticker (B3, US, Crypto, Macro)
+    2. Ordena provedores por prioridade para aquele mercado
+    3. Filtra provedores com circuit breaker aberto
+    4. Tenta em ordem até ter sucesso
+    5. Se todos falharem, usa cache stale
+    """
+
+    # Ordem de prioridade por mercado
+    PROVIDER_PRIORITY = {
+        AssetMarket.B3: [
+            DataSource.BRAPI,
+            DataSource.YFINANCE,
+        ],
+        AssetMarket.NYSE_NASDAQ: [
+            DataSource.YFINANCE,
+            DataSource.ALPHA_VANTAGE,
+            DataSource.TWELVE_DATA,
+        ],
+        AssetMarket.CRYPTO: [
+            DataSource.COINGECKO,
+            DataSource.COINMARKETCAP,
+            DataSource.YFINANCE,
+        ],
+        AssetMarket.MACRO_BR: [
+            DataSource.BCB,
+        ],
+        AssetMarket.MACRO_US: [
+            DataSource.FRED,
+        ],
+    }
+
+    def __init__(
+        self,
+        providers: dict[DataSource, BaseProvider],
+        circuit_breaker: ProviderCircuitBreaker,
+    ):
+        self.providers = providers
+        self.circuit_breaker = circuit_breaker
+
+    def get_ordered_providers(self, ticker: str) -> list[BaseProvider]:
+        """Retorna provedores ordenados por prioridade, filtrando indisponíveis."""
+        market = self._infer_market(ticker)
+        priority_list = self.PROVIDER_PRIORITY.get(market, [DataSource.YFINANCE])
+
+        available = []
+        for source in priority_list:
+            provider = self.providers.get(source)
+            if provider and self.circuit_breaker.can_execute(source.value):
+                available.append(provider)
+
+        return available
+
+    def _infer_market(self, ticker: str) -> AssetMarket:
+        if ticker.endswith(".SA"):
+            return AssetMarket.B3
+        crypto_tickers = {"BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "MATIC", "LINK", "XRP", "DOGE", "BNB"}
+        if ticker.upper() in crypto_tickers:
+            return AssetMarket.CRYPTO
+        if ticker.startswith("selic") or ticker.startswith("ipca") or ticker.startswith("cambio"):
+            return AssetMarket.MACRO_BR
+        return AssetMarket.NYSE_NASDAQ
+```
+
+---
+
+## 7. Quality Gate (quality_gate.py)
+
+```python
+class DataQualityGate:
+    """
+    Valida dados antes de usar/cachear.
+    Rejeita dados claramente errados, detecta anomalias.
+    """
+
+    def validate_quote(self, quote: PriceQuote, previous_quote: Optional[PriceQuote] = None) -> tuple[bool, str]:
+        """
+        Retorna (is_valid, reason).
+        """
+        # Preço zero ou negativo
+        if quote.price <= 0:
+            return False, f"Preço inválido: {quote.price}"
+
+        # Variação absurda (> 50% em um dia = provavelmente erro)
+        if previous_quote and previous_quote.price > 0:
+            change = abs((quote.price - previous_quote.price) / previous_quote.price)
+            # Exceção para cripto que pode ter volatilidade alta
+            max_change = 0.50 if quote.ticker not in ("BTC", "ETH", "SOL") else 0.80
+            if change > max_change:
+                return False, (
+                    f"Variação suspeita de {change*100:.0f}% "
+                    f"({previous_quote.price} → {quote.price})"
+                )
+
+        # Volume zero em horário de mercado (para ações)
+        if quote.is_market_open and quote.volume is not None and quote.volume == 0:
+            if not quote.ticker.endswith("11.SA"):  # FIIs podem ter volume baixo
+                return False, "Volume zero durante horário de mercado"
+
+        return True, "OK"
+
+    def assess_freshness(self, fetched_at: str) -> DataFreshness:
+        """Determina o freshness baseado no timestamp."""
+        from datetime import datetime
+        try:
+            fetched = datetime.fromisoformat(fetched_at)
+            age = (datetime.now() - fetched).total_seconds()
+
+            if age < 60: return DataFreshness.REALTIME
+            if age < 900: return DataFreshness.RECENT        # 15min
+            if age < 3600: return DataFreshness.DELAYED       # 1h
+            if age < 86400: return DataFreshness.STALE        # 24h
+            return DataFreshness.VERY_STALE
+        except Exception:
+            return DataFreshness.UNKNOWN
+```
+
+---
+
+## 8. Service — Orquestrador Principal (service.py)
+
+```python
+class MarketDataService:
+    """
+    Ponto de entrada único para dados de mercado.
+    Gerencia cache, fallback, circuit breakers e qualidade.
+    """
+
+    def __init__(self, redis_client, config: dict):
+        # Providers
+        self.providers = {
+            DataSource.BRAPI: BrapiProvider(config.get("BRAPI_TOKEN")),
+            DataSource.YFINANCE: YFinanceProvider(),
+            DataSource.COINGECKO: CoinGeckoProvider(),
+            DataSource.BCB: BCBProvider(),
+        }
+
+        # Infra
+        self.cache = CacheManager(redis_client)
+        self.circuit_breaker = ProviderCircuitBreaker()
+        self.router = ProviderRouter(self.providers, self.circuit_breaker)
+        self.quality_gate = DataQualityGate()
+        self.health_monitor = HealthMonitor(self.providers, self.circuit_breaker)
+
+    async def get_quote(self, ticker: str) -> PriceQuote:
+        """
+        Busca cotação atual com fallback chain completa.
+
+        Fluxo:
+        1. Verifica cache (L1 → L2)
+        2. Se cache miss, tenta provedores em ordem de prioridade
+        3. Valida dado recebido via Quality Gate
+        4. Se válido, atualiza cache e retorna
+        5. Se todos falharem, retorna cache stale com flag
+        6. Se nem cache stale existir, retorna erro
+        """
+        cache_key = f"quote:{ticker}"
+
+        # 1. Cache check
+        cached, freshness, source = await self.cache.get(cache_key)
+        if cached and freshness in (DataFreshness.REALTIME, DataFreshness.RECENT):
+            return self._dict_to_quote(cached, freshness, source)
+
+        # 2. Tenta provedores
+        providers = self.router.get_ordered_providers(ticker)
+        previous_quote = self._dict_to_quote(cached, DataFreshness.STALE, DataSource.CACHE_STALE) if cached else None
+
+        for provider in providers:
+            try:
+                start = time.time()
+                quote = await asyncio.wait_for(
+                    provider.get_quote(ticker),
+                    timeout=8.0,  # 8s timeout por provider
+                )
+                latency = (time.time() - start) * 1000
+
+                if quote:
+                    # 3. Validação
+                    is_valid, reason = self.quality_gate.validate_quote(quote, previous_quote)
+
+                    if is_valid:
+                        # 4. Sucesso — atualiza cache, registra, retorna
+                        self.circuit_breaker.record_success(provider.name.value)
+                        await self.cache.set(cache_key, self._quote_to_dict(quote))
+
+                        logger.debug(
+                            f"Quote {ticker}: {provider.display_name} "
+                            f"→ R$ {quote.price} ({latency:.0f}ms)"
+                        )
+                        return quote
+                    else:
+                        logger.warning(
+                            f"Dado rejeitado de {provider.display_name} "
+                            f"para {ticker}: {reason}"
+                        )
+                        continue
+
+                self.circuit_breaker.record_failure(provider.name.value)
+
+            except asyncio.TimeoutError:
+                logger.warning(f"Timeout de {provider.display_name} para {ticker}")
+                self.circuit_breaker.record_failure(provider.name.value)
+            except Exception as e:
+                logger.error(f"Erro de {provider.display_name} para {ticker}: {e}")
+                self.circuit_breaker.record_failure(provider.name.value)
+
+        # 5. Todos falharam — cache stale
+        if cached:
+            logger.warning(f"Usando cache stale para {ticker}")
+            stale_quote = self._dict_to_quote(cached, DataFreshness.STALE, DataSource.CACHE_STALE)
+            stale_quote.confidence = 0.5
+            return stale_quote
+
+        # 6. Sem cache nenhum
+        raise MarketDataUnavailableError(
+            f"Não foi possível obter dados para {ticker}. "
+            f"Todos os provedores falharam e não há cache disponível."
+        )
+
+    async def get_batch_quotes(self, tickers: list[str]) -> dict[str, PriceQuote]:
+        """
+        Busca cotações em batch de forma eficiente.
+        Agrupa tickers por mercado e usa batch nativo quando disponível.
+        """
+        results = {}
+        cache_misses = []
+
+        # 1. Verifica cache para todos
+        for ticker in tickers:
+            cached, freshness, source = await self.cache.get(f"quote:{ticker}")
+            if cached and freshness in (DataFreshness.REALTIME, DataFreshness.RECENT):
+                results[ticker] = self._dict_to_quote(cached, freshness, source)
+            else:
+                cache_misses.append(ticker)
+
+        if not cache_misses:
+            return results
+
+        # 2. Agrupa misses por mercado
+        by_market: dict[str, list[str]] = {}
+        for ticker in cache_misses:
+            market = self.router._infer_market(ticker)
+            by_market.setdefault(market.value, []).append(ticker)
+
+        # 3. Busca por grupo
+        for market_key, market_tickers in by_market.items():
+            providers = self.router.get_ordered_providers(market_tickers[0])
+            for provider in providers:
+                try:
+                    batch_result = await asyncio.wait_for(
+                        provider.get_batch_quotes(market_tickers),
+                        timeout=15.0,
+                    )
+                    for ticker, quote in batch_result.items():
+                        is_valid, _ = self.quality_gate.validate_quote(quote)
+                        if is_valid:
+                            results[ticker] = quote
+                            await self.cache.set(f"quote:{ticker}", self._quote_to_dict(quote))
+                    self.circuit_breaker.record_success(provider.name.value)
+
+                    # Remove tickers já obtidos do batch
+                    remaining = [t for t in market_tickers if t not in batch_result]
+                    if not remaining:
+                        break
+                    market_tickers = remaining
+
+                except Exception as e:
+                    self.circuit_breaker.record_failure(provider.name.value)
+                    continue
+
+        # 4. Fallback individual para os que sobraram
+        for ticker in cache_misses:
+            if ticker not in results:
+                try:
+                    results[ticker] = await self.get_quote(ticker)
+                except Exception:
+                    pass
+
+        return results
+
+    async def get_historical(self, ticker, start_date, end_date, interval="1d") -> HistoricalData:
+        """Busca dados históricos com fallback chain."""
+        cache_key = f"hist:{ticker}:{start_date}:{end_date}:{interval}"
+
+        # Cache L2 apenas (histórico é pesado para L1)
+        cached = await self.cache.l2_get(cache_key)
+        if cached:
+            return HistoricalData(**cached)
+
+        providers = self.router.get_ordered_providers(ticker)
+        for provider in providers:
+            try:
+                data = await asyncio.wait_for(
+                    provider.get_historical(ticker, start_date, end_date, interval),
+                    timeout=30.0,  # Histórico pode demorar mais
+                )
+                if data and data.total_bars > 0:
+                    self.circuit_breaker.record_success(provider.name.value)
+                    await self.cache.l2_set(cache_key, data.__dict__)
+                    return data
+            except Exception as e:
+                self.circuit_breaker.record_failure(provider.name.value)
+                continue
+
+        raise MarketDataUnavailableError(f"Histórico indisponível para {ticker}")
+
+    async def get_macro(self, indicator_id: str) -> MacroIndicator:
+        """Busca indicador macroeconômico."""
+        cache_key = f"macro:{indicator_id}"
+        cached = await self.cache.l2_get(cache_key)
+        if cached:
+            return MacroIndicator(**cached)
+
+        bcb = self.providers.get(DataSource.BCB)
+        if bcb:
+            data = await bcb.get_macro_indicator(indicator_id)
+            if data:
+                await self.cache.l2_set(cache_key, data.__dict__)
+                return data
+
+        raise MarketDataUnavailableError(f"Indicador {indicator_id} indisponível")
+
+    # ── Health ──
+
+    async def get_health(self) -> dict:
+        """Retorna status de saúde de todos os provedores."""
+        return await self.health_monitor.check_all()
+
+    # ── Helpers ──
+
+    def _quote_to_dict(self, quote: PriceQuote) -> dict:
+        return quote.__dict__ if hasattr(quote, '__dict__') else {}
+
+    def _dict_to_quote(self, d: dict, freshness: DataFreshness, source: DataSource) -> PriceQuote:
+        quote = PriceQuote(**{k: v for k, v in d.items() if k in PriceQuote.__dataclass_fields__})
+        quote.freshness = freshness
+        quote.source = source
+        return quote
+```
+
+---
+
+## 9. Health Monitor (health_monitor.py)
+
+```python
+class HealthMonitor:
+    """Monitora a saúde de todos os provedores continuamente."""
+
+    def __init__(self, providers, circuit_breaker):
+        self.providers = providers
+        self.circuit_breaker = circuit_breaker
+        self._latencies: dict[str, list[float]] = {}
+        self._success_counts: dict[str, int] = {}
+        self._failure_counts: dict[str, int] = {}
+
+    async def check_all(self) -> dict[str, ProviderStatus]:
+        statuses = {}
+        for source, provider in self.providers.items():
+            try:
+                start = time.time()
+                is_healthy = await asyncio.wait_for(provider.health_check(), timeout=5)
+                latency = (time.time() - start) * 1000
+
+                cb_state = self.circuit_breaker.get_state(source.value)
+                health = ProviderHealth.HEALTHY
+                if cb_state == "open":
+                    health = ProviderHealth.CIRCUIT_OPEN
+                elif not is_healthy:
+                    health = ProviderHealth.UNHEALTHY
+                elif latency > 3000:
+                    health = ProviderHealth.DEGRADED
+
+                statuses[source.value] = ProviderStatus(
+                    provider=source,
+                    health=health,
+                    latency_ms=round(latency, 0),
+                    success_rate_1h=self._calc_success_rate(source.value),
+                    last_success=None,
+                    last_failure=None,
+                    last_error=None,
+                    circuit_state=cb_state,
+                    requests_1h=0,
+                    rate_limit_remaining=None,
+                )
+            except Exception as e:
+                statuses[source.value] = ProviderStatus(
+                    provider=source,
+                    health=ProviderHealth.UNHEALTHY,
+                    latency_ms=0,
+                    success_rate_1h=0,
+                    last_success=None,
+                    last_failure=datetime.now().isoformat(),
+                    last_error=str(e),
+                    circuit_state="open",
+                    requests_1h=0,
+                    rate_limit_remaining=None,
+                )
+        return statuses
+
+    def _calc_success_rate(self, provider_name: str) -> float:
+        success = self._success_counts.get(provider_name, 0)
+        failure = self._failure_counts.get(provider_name, 0)
+        total = success + failure
+        return round((success / total) * 100, 1) if total > 0 else 100.0
+```
+
+---
+
+## 10. Endpoints
+
+```python
+# routers/market_data.py
+
+@router.get("/market/health")
+async def market_data_health():
+    """
+    Status de saúde de todos os provedores de dados.
+    Público — pode ser usado para monitoring externo.
+    """
+    return await market_data_service.get_health()
+
+@router.get("/market/quote/{ticker}")
+async def get_quote(ticker: str, current_user = Depends(get_current_user)):
+    """Retorna cotação atual com metadados de fonte e freshness."""
+    quote = await market_data_service.get_quote(ticker)
+    return {
+        "quote": quote.__dict__,
+        "meta": {
+            "source": quote.source.value,
+            "freshness": quote.freshness.value,
+            "confidence": quote.confidence,
+            "fetched_at": quote.fetched_at,
+        }
+    }
+
+@router.post("/market/quotes/batch")
+async def get_batch_quotes(
+    tickers: list[str],
+    current_user = Depends(get_current_user),
+):
+    """Retorna cotações em batch."""
+    quotes = await market_data_service.get_batch_quotes(tickers)
+    return {
+        ticker: {
+            "quote": q.__dict__,
+            "meta": {"source": q.source.value, "freshness": q.freshness.value},
+        }
+        for ticker, q in quotes.items()
+    }
+
+@router.get("/market/macro/{indicator_id}")
+async def get_macro(indicator_id: str, current_user = Depends(get_current_user)):
+    """Retorna indicador macroeconômico (Selic, IPCA, câmbio, etc.)."""
+    return await market_data_service.get_macro(indicator_id)
+```
+
+---
+
+## 11. Prompt de UI — Indicadores de Fonte de Dados
+
+Adicionar ao prompt de design do frontend:
+
+### Badge de Fonte/Freshness nos dados
+- Cada PriceDisplay recebe um micro-badge (8px, inline) indicando a qualidade do dado:
+  - Verde: REALTIME (< 1min)
+  - Verde-lima: RECENT (< 15min)
+  - Âmbar: DELAYED (< 1h)
+  - Coral: STALE (< 24h) + tooltip "Dado pode estar desatualizado"
+  - Vermelho: VERY_STALE (> 24h) + texto visível "Dados indisponíveis — último valor conhecido"
+
+### Card "Saúde dos Provedores" (Configurações → Avançado)
+- Grid com cada provedor: nome, status (badge colorido), latência, taxa de sucesso
+- Ícone de circuit breaker aberto se aplicável (raio vermelho)
+- Atualiza via WebSocket
+
+### Confidence Indicator no Dashboard
+- Se a confiança média dos dados < 0.8, mostra banner sutil no topo:
+  "Alguns dados podem estar atrasados. Última atualização completa há X minutos."
+
+---
+
+## Variáveis de Ambiente Novas
+
+```
+# Adicionar ao .env
+BRAPI_TOKEN=seu_token_aqui          # Opcional, melhora rate limit
+ALPHA_VANTAGE_API_KEY=              # Opcional
+TWELVE_DATA_API_KEY=                # Opcional
+COINMARKETCAP_API_KEY=              # Opcional
+CACHE_L1_TTL=30
+CACHE_L2_TTL=300
+CACHE_STALE_TTL=86400
+CIRCUIT_BREAKER_THRESHOLD=5
+CIRCUIT_BREAKER_RECOVERY_SECONDS=60
+```
+
+---
+
+## Resumo das Mudanças
+
+| Aspecto | Antes | Depois |
+|---|---|---|
+| Fontes de dados | Apenas yfinance | 6+ provedores (Brapi, yfinance, CoinGecko, BCB, Alpha Vantage, Twelve Data) |
+| Resiliência | Ponto único de falha | Fallback chain por mercado + cache stale |
+| Cache | Nenhum | 3 camadas (L1 memory 30s, L2 Redis 5min, Stale Redis 24h) |
+| Circuit breaker | Não existia | Por provedor (5 falhas → open, 60s recovery) |
+| Dados macro BR | Não existia | API oficial do BCB (Selic, IPCA, câmbio, EMBI, IGP-M) |
+| Validação de dados | Nenhuma | Quality Gate (preço zero, variação absurda, volume zero) |
+| Freshness | Não rastreado | Cada dado tem timestamp, freshness e confidence |
+| Batch requests | Individual | Batch nativo (Brapi, CoinGecko) com agrupamento por mercado |
+| Health monitoring | Não existia | Endpoint /market/health com status por provedor |
+| UI feedback | Nenhum | Badge de freshness em cada dado, banner de confiança |
