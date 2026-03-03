@@ -43,7 +43,8 @@ Full-stack investment portfolio monitoring application with real-time analysis, 
 - `/` - Auth (login/register) with split layout
 - `/dashboard` - Hero patrimony, sparkline, performance bars, urgent recommendations, alert timeline
 - `/portfolios` - Portfolio cards with sparklines, create/delete
-- `/portfolios/:id` - Asset list (expandable rows), filter tabs, risk report, analysis
+- `/portfolios/:id` - Asset list (expandable rows), filter tabs, risk report, analysis, intelligence link
+- `/portfolios/:id/intelligence` - Portfolio Intelligence (diversification, correlation, concentration, factors, adjusted recommendations)
 - `/recommendations` - All recommendations by portfolio with score bars
 - `/alerts` - List/Timeline toggle view, create alerts
 - `/settings` - Profile, risk profile selector, theme toggle, notification toggles
@@ -135,3 +136,32 @@ Located in `server/backtesting/`:
 
 ### Frontend Page: `/backtest`
 Config form → 6 hero metric cards → equity curve chart → drawdown chart → recommendation accuracy → benchmark table → trades table (paginated) → cost breakdown → history list
+
+## Portfolio Intelligence Module (Melhoria #3)
+Located in `server/portfolio-intelligence/`:
+- **types.ts** - Sector/Geography/RiskFactor enums, AssetMetadata, CorrelationMatrix, ConcentrationBreakdown, CorrelationCluster, FactorExposure, DiversificationScore, RecommendationAdjustment, PortfolioIntelligenceResult
+- **asset-registry.ts** - Static registry of 20+ assets (PETR4.SA, VALE3.SA, ITUB4.SA, BTC, ETH, AAPL, NVDA, etc.) with sector, geography, risk factors, factor sensitivity. Fallback inference for unknown tickers
+- **correlation-analyzer.ts** - Pearson correlation matrix from daily returns, agglomerative clustering (pure TS), cluster detection (threshold 0.60)
+- **concentration-analyzer.ts** - HHI index, concentration analysis across 4 dimensions (individual, sector, geography, asset class), configurable warning thresholds
+- **factor-exposure.ts** - Weighted factor exposure scoring per risk factor, risk levels (low/medium/high/critical), hedge suggestions
+- **diversification-scorer.ts** - Overall diversification score (0-100) from 5 sub-scores: sector 25%, geography 15%, asset class 20%, correlation 25%, factor 15%. Grades A-F
+- **recommendation-adjuster.ts** - Adjusts individual recommendation scores based on portfolio context (concentration penalty, diversification bonus, cluster redundancy, factor exposure)
+- **orchestrator.ts** - Coordinates all analyzers into a single PortfolioIntelligenceResult
+- **index.ts** - Barrel exports
+
+### API Endpoints
+- `GET /api/v1/portfolios/:id/intelligence` - Full portfolio intelligence analysis
+- `GET /api/v1/portfolios/:id/correlation-matrix` - Correlation matrix + clusters
+- `GET /api/v1/portfolios/:id/concentration` - Concentration breakdowns
+- `GET /api/v1/portfolios/:id/factor-exposure` - Factor exposures
+- `GET /api/v1/portfolios/:id/diversification-score` - Diversification score with grade
+
+### Frontend Page: `/portfolios/:id/intelligence`
+5 tabs: Visao Geral (grade card + 5 progress bars + suggestions), Correlacao (NxN heatmap + clusters), Concentracao (3 pie charts + individual bars + HHI), Fatores (exposure bars + hedge suggestions), Rec. Ajustadas (before/after table with delta + expandable reasons)
+
+### Adjustment Rules
+- Concentration penalty: up to -12 (single asset >=35%) or -6 (>=20%)
+- Sector concentration penalty: up to -10 (>=60%) or -5 (>=40%)
+- Single sector representative bonus: +6
+- Cluster redundancy penalty: -10 (worst half of correlated cluster)
+- Critical factor exposure penalty: -5

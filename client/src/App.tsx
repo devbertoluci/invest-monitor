@@ -17,6 +17,7 @@ import RecommendationsPage from "@/pages/recommendations-page";
 import AlertsPage from "@/pages/alerts-page";
 import SettingsPage from "@/pages/settings-page";
 import BacktestPage from "@/pages/backtest-page";
+import PortfolioIntelligencePage from "@/pages/portfolio-intelligence-page";
 
 function Breadcrumb() {
   const [location] = useLocation();
@@ -67,6 +68,7 @@ function AuthenticatedLayout() {
               <Route path="/dashboard" component={DashboardPage} />
               <Route path="/portfolios" component={PortfoliosPage} />
               <Route path="/portfolios/:id" component={PortfolioDetailPage} />
+              <Route path="/portfolios/:id/intelligence" component={PortfolioIntelligencePage} />
               <Route path="/recommendations" component={RecommendationsPage} />
               <Route path="/backtest" component={BacktestPage} />
               <Route path="/alerts" component={AlertsPage} />

@@ -23,6 +23,7 @@ import {
   Zap,
   ChevronDown,
   ChevronUp,
+  Brain,
 } from "lucide-react";
 import type { Asset, AssetRecommendation } from "@shared/schema";
 
@@ -280,6 +281,15 @@ export default function PortfolioDetailPage() {
           </h1>
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => navigate(`/portfolios/${portfolioId}/intelligence`)}
+            data-testid="button-intelligence"
+          >
+            <Brain className="w-3.5 h-3.5 mr-1.5" />
+            Inteligencia
+          </Button>
           <Button
             size="sm"
             variant="outline"

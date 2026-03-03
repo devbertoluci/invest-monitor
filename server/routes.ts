@@ -18,6 +18,9 @@ import {
 } from "@shared/schema";
 import { runBacktest } from "./backtesting";
 import type { BacktestConfig } from "./backtesting";
+import { analyzePortfolioIntelligence } from "./portfolio-intelligence";
+import { analyzeAsset } from "./recommendation-engine";
+import { generatePriceHistory } from "./backtesting/data-loader";
 import { z } from "zod";
 
 const backtestConfigSchema = z.object({
@@ -591,6 +594,102 @@ export async function registerRoutes(
     }
     await storage.deleteBacktestRun(run.id);
     res.json({ message: "Backtest removido com sucesso" });
+  });
+
+  // ===================== PORTFOLIO INTELLIGENCE =====================
+
+  async function buildIntelligence(portfolioId: string, userId: string) {
+    const portfolio = await storage.getPortfolio(portfolioId);
+    if (!portfolio || portfolio.userId !== userId) return null;
+
+    const user = await storage.getUser(userId);
+    const assetsList = await storage.getAssetsByPortfolio(portfolioId);
+    if (assetsList.length === 0) return null;
+
+    const endDate = new Date().toISOString().slice(0, 10);
+    const start = new Date();
+    start.setDate(start.getDate() - 120);
+    const startDate = start.toISOString().slice(0, 10);
+
+    const priceHistories: Record<string, number[]> = {};
+    for (const asset of assetsList) {
+      const history = generatePriceHistory(
+        asset.ticker,
+        startDate,
+        endDate,
+        parseFloat(asset.currentPrice || "50")
+      );
+      priceHistories[asset.ticker] = history.bars.map((b) => b.close);
+    }
+
+    const individualRecs: Record<string, any> = {};
+    for (const asset of assetsList) {
+      individualRecs[asset.ticker] = analyzeAsset(asset, user?.riskProfile || "MODERADO");
+    }
+
+    const assetsForAnalysis = assetsList.map((a) => ({
+      ticker: a.ticker,
+      currentValue: parseFloat(a.currentValue || "0"),
+      assetType: a.assetType,
+    }));
+
+    const result = await analyzePortfolioIntelligence(
+      assetsForAnalysis,
+      priceHistories,
+      individualRecs,
+      90
+    );
+    return result;
+  }
+
+  app.get("/api/v1/portfolios/:id/intelligence", authMiddleware, async (req, res) => {
+    try {
+      const result = await buildIntelligence(req.params.id, (req as any).userId);
+      if (!result) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro na analise de inteligencia" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/correlation-matrix", authMiddleware, async (req, res) => {
+    try {
+      const result = await buildIntelligence(req.params.id, (req as any).userId);
+      if (!result) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      res.json({ correlationMatrix: result.correlationMatrix, clusters: result.clusters });
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/concentration", authMiddleware, async (req, res) => {
+    try {
+      const result = await buildIntelligence(req.params.id, (req as any).userId);
+      if (!result) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      res.json(result.concentration);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/factor-exposure", authMiddleware, async (req, res) => {
+    try {
+      const result = await buildIntelligence(req.params.id, (req as any).userId);
+      if (!result) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      res.json(result.factorExposures);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro" });
+    }
+  });
+
+  app.get("/api/v1/portfolios/:id/diversification-score", authMiddleware, async (req, res) => {
+    try {
+      const result = await buildIntelligence(req.params.id, (req as any).userId);
+      if (!result) return res.status(404).json({ message: "Carteira nao encontrada ou sem ativos" });
+      res.json(result.diversificationScore);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro" });
+    }
   });
 
   async function recalcPortfolio(portfolioId: string) {
